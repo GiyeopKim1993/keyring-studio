@@ -1,0 +1,133 @@
+{
+ "batchHead": "2/2 처리 완료",
+ "batchDone": 2,
+ "navAfterProcess": [
+  false,
+  false
+ ],
+ "items": [
+  {
+   "whiteInfo": "화이트 면적 1436.64 mm² · 작은 섬 0개 제거.",
+   "metricStatus": "PASS",
+   "metricSize": "24.4 × 61.0 mm",
+   "metricComponents": "1",
+   "metricHoles": "0",
+   "metricWebs": "0",
+   "keyringInfo": "구멍 (46.94, 18.68) mm · 회전 -0.002° · 반복 1회 · 브리지 2개",
+   "keyringMeta": "외곽 65.0 × 48.3 mm · 면적 2421.2 mm² · 구멍 r1.5 mm(주변 재료 2.41 mm) · 보스 r3.5 mm · 목 폭 10 mm · 상단 여유 6 mm",
+   "outputName": "stand-a",
+   "tint": {
+    "value": "100",
+    "label": "화이트 농도 · 항목 1/2",
+    "out": "100%"
+   },
+   "exports": [
+    false,
+    false,
+    false,
+    false
+   ]
+  },
+  {
+   "whiteInfo": "화이트 면적 635.01 mm² · 작은 섬 0개 제거.",
+   "metricStatus": "PASS",
+   "metricSize": "61.0 × 38.8 mm",
+   "metricComponents": "1",
+   "metricHoles": "0",
+   "metricWebs": "0",
+   "keyringInfo": "구멍 (46.94, 18.68) mm · 회전 -0.002° · 반복 1회 · 브리지 2개",
+   "keyringMeta": "외곽 65.0 × 48.3 mm · 면적 2421.2 mm² · 구멍 r1.5 mm(주변 재료 2.41 mm) · 보스 r3.5 mm · 목 폭 10 mm · 상단 여유 6 mm",
+   "outputName": "stand-b",
+   "tint": {
+    "value": "100",
+    "label": "화이트 농도 · 항목 2/2",
+    "out": "100%"
+   },
+   "exports": [
+    false,
+    false,
+    false,
+    false
+   ]
+  }
+ ],
+ "tint": {
+  "item2": {
+   "value": "40",
+   "label": "화이트 농도 · 항목 2/2",
+   "out": "40%"
+  },
+  "item1WhileItem2Edited": {
+   "value": "100",
+   "label": "화이트 농도 · 항목 1/2",
+   "out": "100%"
+  },
+  "item2Restored": {
+   "value": "40",
+   "label": "화이트 농도 · 항목 2/2",
+   "out": "40%"
+  }
+ },
+ "dirty": {
+  "status": "파이프라인 설정이 변경되었습니다. 다시 실행한 뒤 내보내세요.",
+  "exports": [
+   true,
+   true,
+   true,
+   true
+  ],
+  "keyringInfo": "다시 실행 필요"
+ },
+ "rerun": {
+  "whiteInfo": "화이트 면적 588.65 mm² · 작은 섬 0개 제거.",
+  "metricStatus": "PASS",
+  "metricSize": "59.0 × 37.5 mm",
+  "metricComponents": "1",
+  "metricHoles": "0",
+  "metricWebs": "0",
+  "keyringInfo": "구멍 (45.39, 17.95) mm · 회전 -0.006° · 반복 1회 · 브리지 2개",
+  "keyringMeta": "외곽 63.0 × 47.0 mm · 면적 2271.4 mm² · 구멍 r1.5 mm(주변 재료 2.41 mm) · 보스 r3.5 mm · 목 폭 10 mm · 상단 여유 6 mm",
+  "outputName": "stand-b",
+  "tint": {
+   "value": "40",
+   "label": "화이트 농도 · 항목 2/2",
+   "out": "40%"
+  },
+  "exports": [
+   false,
+   false,
+   false,
+   false
+  ],
+  "status": "처리 완료 · 브러시/지우개로 직접 수정할 수 있습니다."
+ },
+ "nesting": {
+  "status": "행 1개 [2개·끝 92.8] · 배치 2/2 · 점유율 4.1% · 사용 높이 70.4 mm",
+  "summary": "400 × 300 mm",
+  "editStepHidden": false,
+  "hasPreviewSvg": true,
+  "rotateEnabled": null,
+  "previewNaN": 0,
+  "sheets": 1
+ },
+ "modeSheet": {
+  "single": true,
+  "sheet": false,
+  "hint": "배치 · 시트 PDF"
+ },
+ "modeSingle": {
+  "single": false,
+  "sheet": true,
+  "hint": "PDF · SVG · PNG"
+ },
+ "swatches": {
+  "customWrap": "",
+  "white": "MyWhite",
+  "cut": "MyCut"
+ },
+ "afterClear": {
+  "count": "0개",
+  "nestingStatus": "",
+  "preview": "nesting-preview hidden"
+ }
+}

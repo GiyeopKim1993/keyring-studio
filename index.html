@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Keyring Studio · 로컬 키링 변환·배치 도구</title>
+  <link rel="stylesheet" href="styles.css" />
+  <script defer src="vendor/clipper.js"></script>
+  <script defer src="pdf.js"></script>
+  <script defer src="cut-vector.js"></script>
+  <script defer src="keyring.js"></script>
+  <script defer src="nesting-geometry.js"></script>
+  <script defer src="nesting.js"></script>
+  <script defer src="pdf-import.js"></script>
+  <script defer src="rle.js"></script>
+  <script defer src="render-state.js"></script>
+  <script defer src="batch-store.js"></script>
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="brand-mark">K</span><div><strong>Keyring Studio</strong><small>키링 변환 · 화이트 · 칼선 · 배치</small></div></div>
+    <div class="local-badge"><span class="pulse"></span> 파일은 이 브라우저 밖으로 나가지 않습니다</div>
+  </header>
+
+  <main class="shell">
+    <nav class="workflow-nav" aria-label="작업 단계">
+      <button id="workflowStep1" class="workflow-step active" aria-current="step" data-goto="stepUpload"><span class="step">01</span> 업로드</button>
+      <button id="workflowStep2" class="workflow-step" data-goto="stepSettings"><span class="step">02</span> 세부설정</button>
+      <button id="workflowStep3" class="workflow-step" disabled data-goto="stepEdit"><span class="step">03</span> 편집</button>
+      <button id="workflowStep4" class="workflow-step" disabled data-goto="exportPanel"><span class="step">04</span> 내보내기</button>
+    </nav>
+    <div id="batchQueueBar" class="batch-queue-bar hidden" aria-live="polite"></div>
+    <aside class="sidebar">
+      <section class="card" id="stepUpload">
+        <div class="section-title"><span class="step">01</span><div><h2>이미지</h2><p>배경이 투명한 PNG · WEBP</p></div></div>
+        <label id="dropZone" class="drop-zone" for="fileInput">
+          <input id="fileInput" type="file" accept="image/png,image/webp" multiple />
+          <span class="upload-icon">↑</span><strong>이미지를 끌어놓거나 클릭</strong><small>여러 장을 넣으면 한 번에 처리합니다</small>
+        </label>
+        <div id="fileMeta" class="file-meta hidden"></div>
+        <button id="batchProcessBtn" class="batch-process-button hidden" disabled>전체 이미지 처리</button>
+        <button id="processBtn" class="primary-button" disabled><span>▶</span> 외곽선 만들기</button>
+        <div id="pipelineStatus" class="status-line">이미지를 넣으면 시작할 수 있습니다.</div>
+        <p id="whiteInfo" class="micro-note hidden" aria-live="polite"></p>
+      </section>
+
+      <section class="card" id="stepSettings">
+        <div class="section-title"><span class="step">02</span><div><h2>설정</h2><p>모두 이 한 곳에서</p></div></div>
+
+        <div class="settings-group">
+          <h3 class="group-title">형태</h3>
+          <label class="check-row" for="flipX"><input id="flipX" type="checkbox" /> 좌우 반전 <span class="micro-note-inline">원본을 뒤집은 뒤 시작</span></label>
+          <div class="setting-row"><label for="heightInput">최종 크기 <span class="micro-note-inline">긴 변 기준</span></label><div class="input-with-unit"><input id="heightInput" type="number" min="20" max="200" step="0.1" value="65" title="높이와 폭 중 긴 변이 이 크기에 맞춰집니다"/><span>mm</span></div></div>
+          <div class="setting-row"><label for="offsetInput">외곽 여유</label><div class="input-with-unit"><input id="offsetInput" type="number" min="0" max="10" step="0.1" value="2"/><span>mm</span></div></div>
+          <div class="setting-row"><label for="webInput">목 보강 폭</label><div class="input-with-unit"><input id="webInput" type="number" min="4" max="30" step="0.5" value="10"/><span>mm</span></div></div>
+          <div class="setting-row"><label for="gapInput">틈 메우기</label><div class="input-with-unit"><input id="gapInput" type="number" min="0" max="12" step="0.5" value="4"/><span>mm</span></div></div>
+          <div class="scaffold-card">
+            <div class="scaffold-head"><span>키링 헤드 <i>자동</i></span><output id="keyringInfo" aria-live="polite">처리 후 계산</output></div>
+            <p id="keyringMeta">구멍·보스 위치는 처리 후 표시</p>
+          </div>
+          <details class="advanced"><summary>세부 조정 <span class="micro-note-inline">보통 건드리지 않아도 됩니다</span></summary>
+            <div class="setting-row"><label>작은 조각 제거</label><div class="input-with-unit"><input id="speckInput" type="number" value="1" min="0" max="20" step="0.1"/><span>mm²</span></div></div>
+            <div class="setting-row"><label>알파 임계값</label><div class="input-with-unit"><input id="alphaInput" type="number" value="8" min="1" max="254"/><span>α</span></div></div>
+            <details class="scaffold-tiers"><summary>키링 헤드 규격 <span class="micro-note-inline">illupdf 기준</span></summary>
+              <table><thead><tr><th>항목</th><th>치수</th></tr></thead><tbody>
+                <tr><td>구멍 지름</td><td>3 mm (r 1.5)</td></tr>
+                <tr><td>보스(보강 원) 지름</td><td>7 mm (r 3.5)</td></tr>
+                <tr><td>넥(목) 폭</td><td>8 mm</td></tr>
+                <tr><td>보스-본체 최소 간격</td><td>5 mm (가까우면 브리지)</td></tr>
+                <tr><td>섬 부착 브리지 폭</td><td>3.5 mm</td></tr>
+                <tr><td>행잉 밸런스 허용각</td><td>θ ≤ 0.01 rad</td></tr>
+              </tbody></table>
+              <p>구멍은 실루엣 꼭대기에서 자동 배치되고, 걸었을 때 수평이 되도록 좌우 위치(θ)를 반복 계산합니다. 측면 여유가 부족하면 0.1 mm씩 위로 이동합니다.</p>
+            </details>
+          </details>
+        </div>
+
+        <div class="settings-group">
+          <h3 class="group-title">화이트 · 칼선</h3>
+          <label class="check-row" for="whitePreview"><input id="whitePreview" type="checkbox" checked /> 화이트 영역 화면에 표시</label>
+        </div>
+
+        <div class="settings-group">
+          <h3 class="group-title">시트</h3>
+          <div class="setting-row"><label>시트 크기</label><div class="input-pair sheet-size"><input id="sheetW" type="number" min="50" max="2000" step="1" value="400" aria-label="시트 가로"/><b>×</b><input id="sheetH" type="number" min="50" max="2000" step="1" value="300" aria-label="시트 세로"/><span>mm</span></div></div>
+          <div class="setting-row"><label for="sheetGap">개체 간격</label><div class="input-with-unit"><input id="sheetGap" type="number" min="0" max="10" step="0.05" value="0.25"/><span>mm</span></div></div>
+          <details class="advanced"><summary>배치 탐색 <span class="micro-note-inline">전략 실험</span></summary>
+            <div class="setting-row"><label for="packOrder">배치 순서</label>
+              <select id="packOrder" class="field-control">
+                <option value="input">입력 순서</option>
+                <option value="auto" selected>자동 · 적은 시트 채택</option>
+                <option value="size-desc">큰 항목 우선</option>
+                <option value="size-asc">작은 항목 우선</option>
+              </select>
+            </div>
+            <div class="setting-row"><label for="rotPolicy">방향 정책</label>
+              <select id="rotPolicy" class="field-control">
+                <option value="hole-up" selected>구멍 위 고정 (0°)</option>
+                <option value="hole-up-flip">구멍 위 + 뒤집기 (0/180°)</option>
+                <option value="long-side">긴 변 맞춤 (0/90/180/270°)</option>
+              </select>
+            </div>
+            <div class="setting-row"><label for="packPrecision">탐색 정밀도</label>
+              <select id="packPrecision" class="field-control">
+                <option value="fast">빠름</option>
+                <option value="standard" selected>표준</option>
+                <option value="thorough">정밀</option>
+              </select>
+            </div>
+            <label class="check-row" for="packAbsorb"><input id="packAbsorb" type="checkbox" /> 마지막 시트 앞 시트로 흡수 <span class="micro-note-inline">실험</span></label>
+            <p class="micro-note">17개 이상 배치에서 측정한 결과입니다. 어느 순서가 이기는지는 잡마다 달라서, 자동은 세 순서로 따로 싸 보고 시트가 적은 쪽을 채택합니다(보통 1배 — 면적 하한에 닿으면 즉시 중단, 최악 3배 · 동률은 입력 순서 유지). 큰 항목 우선만 쓰면 오히려 늘 수 있고(−3 / +9), 작은 항목 우선도 62종 실측에서 시트를 1장 늘렸으며, 정밀과 흡수는 시트를 줄이지 못하고 시간만 1.3배 · 6배 씁니다. 자동이 기본값이고, 동률 때는 입력 순서 결과를 그대로 씁니다.</p>
+          </details>
+          <p class="micro-note">키링은 구멍으로 매달리므로 기본 방향 정책은 <b>구멍 위 고정(0°)</b>입니다 — 회전을 허용하면 구멍이 옆이나 아래로 향한 제품이 나옵니다. 0/180°와 긴 변 맞춤은 시트 수를 비교해 보려는 실험용이고, 이 사이트에는 스탠디용 35 mm 슬릿 베이스 채우기가 없습니다(키링·스탠디·베이스 혼합 배치는 별도 사이트에서 다룹니다).</p>
+        </div>
+
+      </section>
+    </aside>
+
+    <section class="workspace">
+      <div class="workspace-head" id="stepEdit">
+        <div class="ws-title"><span class="step">03</span><div><h1>편집</h1><p>브러시로 살을 더하고, 지우개로 깎아냅니다.</p></div></div>
+        <div class="view-actions">
+          <button id="fitBtn" class="ghost-button" disabled>화면 맞춤</button>
+          <button id="undoBtn" class="ghost-button" disabled>↶ 되돌리기</button>
+          <button id="resetEditsBtn" class="ghost-button" disabled>자동 결과로</button>
+        </div>
+      </div>
+
+      <div class="editor-toolbar">
+        <div class="tool-group">
+          <button id="brushTool" class="tool-button active" disabled><span class="tool-dot brush-dot"></span>브러시</button>
+          <button id="eraserTool" class="tool-button" disabled><span class="tool-dot eraser-dot"></span>지우개</button>
+        </div>
+        <div class="layer-toggles" aria-label="표시 항목">
+          <button class="layer-toggle active" data-layer="art" aria-pressed="true"><span class="eye">◉</span> 아트</button>
+          <button class="layer-toggle active" data-layer="white" aria-pressed="true"><span class="eye">◉</span> 화이트</button>
+          <button class="layer-toggle active" data-layer="cut" aria-pressed="true"><span class="eye">◉</span> 칼선</button>
+        </div>
+        <div class="edit-tint" title="이 작업(배치 항목) 오브젝트의 화이트 농도. 100%는 완전 불투명, 낮추면 반투명 화이트로 인쇄됩니다.">
+          <label for="editWhiteTint" id="editTintLabel">화이트 농도</label>
+          <input id="editWhiteTint" type="range" min="0" max="100" step="1" value="100" disabled aria-label="화이트 농도"/>
+          <output id="editWhiteTintText">100%</output>
+        </div>
+        <div class="brush-size"><label for="brushSize">브러시</label><input id="brushSize" type="range" min="1" max="20" step="0.5" value="10" disabled/><output id="brushSizeText">10 mm</output></div>
+        <div class="color-key"><span><i class="key-outline"></i>외곽</span><span><i class="key-added"></i>추가</span><span><i class="key-white"></i>화이트</span></div>
+      </div>
+
+      <div id="canvasWrap" class="canvas-wrap empty-state">
+        <div id="emptyMessage" class="empty-message"><div class="empty-art">⌁</div><h2>이미지를 넣어 시작하세요</h2><p>왼쪽에서 PNG 또는 WEBP를 넣고 <b>외곽선 만들기</b>를 누르면 여기에 나타납니다.</p></div>
+        <canvas id="editorCanvas" aria-label="외곽선 편집 캔버스"></canvas>
+      </div>
+
+      <div class="metrics-bar">
+        <div><span>상태</span><strong id="metricStatus">대기</strong></div>
+        <div><span>크기</span><strong id="metricSize">—</strong></div>
+        <div><span>조각</span><strong id="metricComponents">—</strong></div>
+        <div><span>구멍</span><strong id="metricHoles">—</strong></div>
+        <div><span>보강</span><strong id="metricWebs">—</strong></div>
+      </div>
+
+      <details class="panel expo" id="exportPanel" open>
+        <summary><span class="step">04</span><h2>내보내기</h2><span id="expoSummary" class="panel-hint">PDF · SVG · PNG</span></summary>
+        <div class="export-mode" role="group" aria-label="내보내기 형식">
+          <button id="modeSingle" class="mode-button active" type="button" aria-pressed="true">단품</button>
+          <button id="modeSheet" class="mode-button" type="button" aria-pressed="false">네스팅 시트</button>
+        </div>
+        <div class="expo-names">
+          <h3 class="group-title">내보내기 이름</h3>
+          <div class="setting-row"><label for="outputName">파일명</label>
+            <input id="outputName" class="field-control" type="text" value="outline-studio" maxlength="120" autocomplete="off" />
+          </div>
+          <div class="setting-row"><label for="whiteSwatch">화이트 스와치</label>
+            <select id="whiteSwatch" class="field-control">
+              <option value="spot_1" selected>spot_1</option>
+              <option value="rdg_white">rdg_white</option>
+              <option value="white">white</option>
+              <option value="custom">직접 입력</option>
+            </select>
+          </div>
+          <div id="whiteCustomWrap" class="hidden">
+            <input id="whiteCustom" class="field-control" type="text" maxlength="127" placeholder="예: White_Ink" autocomplete="off" aria-label="화이트 스와치 이름" />
+          </div>
+          <div class="setting-row"><label for="cutSwatch">칼선 스와치</label>
+            <input id="cutSwatch" class="field-control" type="text" maxlength="127" value="CutContour" autocomplete="off" />
+          </div>
+          <p class="micro-note">단품·네스팅 시트 모두 <b>저장 시점</b>의 이 이름이 적용됩니다. 파일명은 항목마다 따로 기억되고, 가져온 PDF의 기존 스와치는 무시됩니다.</p>
+        </div>
+
+        <div id="singleExportBox">
+          <div class="export-buttons">
+            <button id="pdfBtn" class="export-primary" disabled>PDF 저장</button>
+            <button id="svgBtn" disabled>SVG</button>
+            <button id="pngBtn" disabled>PNG</button>
+            <button id="jsonBtn" disabled>검사 JSON</button>
+          </div>
+          <p class="micro-note">PDF에는 <b>Artwork · White · Cutline</b> 세 레이어가 CMYK 별색으로 들어갑니다.</p>
+        </div>
+
+        <div id="sheetExportBox" hidden>
+          <p class="micro-note sheet-size-note"><span id="nestSummaryText">배치</span></p>
+          <div class="nest-step">
+            <h3>1 · 완성된 PDF 추가 <span class="micro-note-inline">선택</span></h3>
+            <label class="pdf-drop" for="pdfImportInput">
+              <input id="pdfImportInput" type="file" accept="application/pdf,.pdf" multiple />
+              <span>PDF 끌어놓기 / 선택</span>
+            </label>
+            <ul id="pdfImportList" class="pdf-import-list" aria-live="polite"></ul>
+            <div class="nest-inline" id="pdfImportCountWrap"><span id="pdfImportCount">0개</span><button id="pdfImportClear" type="button" class="ghost-button small">비우기</button></div>
+          </div>
+
+          <div class="nest-step">
+            <h3>2 · 배치</h3>
+            <div class="nesting-buttons">
+              <button id="nestingPreviewBtn" type="button">자동 배치</button>
+              <button id="nestingPdfBtn" type="button" class="export-primary">시트 PDF 저장</button>
+            </div>
+            <p id="nestingStatus" class="micro-note" aria-live="polite"></p>
+          </div>
+
+          <div class="nest-step" id="nestEditStep" hidden>
+            <h3>3 · 손으로 고치기</h3>
+            <p class="micro-note">시트에서 개체를 끌어 옮기거나 지울 수 있습니다. 회전은 막아 두었습니다 — 구멍이 위를 향해야 매달 수 있습니다.</p>
+            <div class="nest-toolbar">
+              <button id="nestDeleteBtn" class="ghost-button danger" type="button" disabled>삭제</button>
+              <button id="nestResetBtn" class="ghost-button" type="button">자동 배치로</button>
+            </div>
+            <div id="nestingPreview" class="nesting-preview hidden" aria-live="polite"></div>
+          </div>
+        </div>
+      </details>
+
+      <div class="notice"><b>참고</b> 이 도구는 형상 검사·편집 도구입니다. 실제 재료와 두께에 따른 강도는 시제품으로 확인하세요.</div>
+    </section>
+  <div id="toast" class="toast" role="status"></div>
+</body>
+</html>

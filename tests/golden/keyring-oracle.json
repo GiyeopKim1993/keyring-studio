@@ -1,0 +1,344 @@
+{
+ "rect-40x60": {
+  "holeMm": [
+   20.000031343195275,
+   -3.499897222222222
+  ],
+  "thetaRad": 7.950744689756759e-07,
+  "iterations": 1,
+  "outerAreaMm2": 2851.601241292779,
+  "bboxMm": [
+   -1.999897222222222,
+   -7.497233333333332,
+   41.99995833333333,
+   61.999988888888886
+  ],
+  "outerPoints": 1276,
+  "rawOuterPoints": 954,
+  "cleanupApplied": true
+ },
+ "rect-60x40-wide": {
+  "holeMm": [
+   30.000047022600825,
+   -3.499897222222222
+  ],
+  "thetaRad": 1.1976337598267668e-06,
+  "iterations": 1,
+  "outerAreaMm2": 2851.601180497894,
+  "bboxMm": [
+   -1.999897222222222,
+   -7.497233333333332,
+   61.999988888888886,
+   41.99995833333333
+  ],
+  "outerPoints": 1279,
+  "rawOuterPoints": 953,
+  "cleanupApplied": true
+ },
+ "circle-r25-24gon": {
+  "holeMm": [
+   29.999949233276784,
+   1.5010805555555553
+  ],
+  "thetaRad": 6.271394864153269e-07,
+  "iterations": 1,
+  "outerAreaMm2": 2307.8816788435997,
+  "bboxMm": [
+   3.001433333333333,
+   -2.496255555555555,
+   56.99901111111111,
+   56.99901111111111
+  ],
+  "outerPoints": 1308,
+  "rawOuterPoints": 1007,
+  "cleanupApplied": true
+ },
+ "L-shape": {
+  "holeMm": [
+   11.37913255175541,
+   -3.499897222222222
+  ],
+  "thetaRad": 1.6699386417098058e-06,
+  "iterations": 1,
+  "outerAreaMm2": 1612.5839632590184,
+  "bboxMm": [
+   -1.999897222222222,
+   -7.497233333333332,
+   31.999766666666666,
+   61.999988888888886
+  ],
+  "outerPoints": 1670,
+  "rawOuterPoints": 1266,
+  "cleanupApplied": true
+ },
+ "T-shape": {
+  "holeMm": [
+   30.00004830502205,
+   -3.499897222222222
+  ],
+  "thetaRad": 1.6674471293628324e-06,
+  "iterations": 1,
+  "outerAreaMm2": 2063.5673000151496,
+  "bboxMm": [
+   -1.999897222222222,
+   -7.497233333333332,
+   61.999988888888886,
+   61.999988888888886
+  ],
+  "outerPoints": 2144,
+  "rawOuterPoints": 1619,
+  "cleanupApplied": true
+ },
+ "triangle-apex-up": {
+  "holeMm": [
+   29.99993270103404,
+   -3.376425
+  ],
+  "thetaRad": 1.0941107651830718e-06,
+  "iterations": 1,
+  "outerAreaMm2": 2254.552294637388,
+  "bboxMm": [
+   -1.938161111111111,
+   -7.373761111111111,
+   61.93825277777778,
+   61.999988888888886
+  ],
+  "outerPoints": 1062,
+  "rawOuterPoints": 795,
+  "cleanupApplied": true
+ },
+ "U-notch-6": {
+  "holeMm": [
+   20.000031412506104,
+   -2.449718165638206
+  ],
+  "thetaRad": -3.159134734529943e-07,
+  "iterations": 1,
+  "outerAreaMm2": 2842.4941244015154,
+  "bboxMm": [
+   -1.999897222222222,
+   -6.447013888888888,
+   41.99995833333333,
+   61.999988888888886
+  ],
+  "outerPoints": 1254,
+  "rawOuterPoints": 935,
+  "cleanupApplied": true
+ },
+ "rect-with-island": {
+  "holeMm": [
+   21.786769264209614,
+   -3.499897222222222
+  ],
+  "thetaRad": 1.2065435671038509e-06,
+  "iterations": 1,
+  "outerAreaMm2": 2582.351687324825,
+  "bboxMm": [
+   -1.999897222222222,
+   -7.497233333333332,
+   54.00004722222222,
+   51.99979722222222
+  ],
+  "outerPoints": 2265,
+  "rawOuterPoints": 1743,
+  "cleanupApplied": true
+ },
+ "trapezoid-lean": {
+  "holeMm": [
+   26.08397320723,
+   -3.499897222222222
+  ],
+  "thetaRad": 1.0544210047378207e-06,
+  "iterations": 1,
+  "outerAreaMm2": 2282.9300357586358,
+  "bboxMm": [
+   -1.9656777777777779,
+   -7.497233333333332,
+   51.97757222222222,
+   51.99979722222222
+  ],
+  "outerPoints": 1339,
+  "rawOuterPoints": 977,
+  "cleanupApplied": true
+ },
+ "plinth-bridge": {
+  "holeMm": [
+   20.00003216394993,
+   0.5002499999999999
+  ],
+  "thetaRad": -3.7165141544172406e-06,
+  "iterations": 1,
+  "outerAreaMm2": 2028.9217485377728,
+  "bboxMm": [
+   -1.999897222222222,
+   -3.497086111111111,
+   41.99995833333333,
+   51.99979722222222
+  ],
+  "outerPoints": 1541,
+  "rawOuterPoints": 1179,
+  "cleanupApplied": true
+ },
+ "asym-plinth-right": {
+  "holeMm": [
+   30.222494376418393,
+   6.4999416666666665
+  ],
+  "thetaRad": 1.237839043370337e-06,
+  "iterations": 1,
+  "outerAreaMm2": 2891.250728090322,
+  "bboxMm": [
+   -1.999897222222222,
+   2.00025,
+   61.999988888888886,
+   51.99979722222222
+  ],
+  "outerPoints": 2081,
+  "rawOuterPoints": 1572,
+  "cleanupApplied": true
+ },
+ "side-plinth-left": {
+  "holeMm": [
+   29.944433124499913,
+   1.9370260435574407
+  ],
+  "thetaRad": 0.0006155600789984656,
+  "iterations": 1,
+  "outerAreaMm2": 2907.0944715421583,
+  "bboxMm": [
+   -1.999897222222222,
+   -2.060222222222222,
+   61.999988888888886,
+   51.99979722222222
+  ],
+  "outerPoints": 1593,
+  "rawOuterPoints": 1215,
+  "cleanupApplied": true
+ },
+ "offcentre-notch": {
+  "holeMm": [
+   27.492607015943722,
+   -3.499897222222222
+  ],
+  "thetaRad": 0.00046131035873927173,
+  "iterations": 1,
+  "outerAreaMm2": 3521.381022984527,
+  "bboxMm": [
+   -1.999897222222222,
+   -7.497233333333332,
+   57.000069444444435,
+   57.000069444444435
+  ],
+  "outerPoints": 1434,
+  "rawOuterPoints": 1067,
+  "cleanupApplied": true
+ },
+ "comb-teeth-left": {
+  "holeMm": [
+   28.226510417478856,
+   9.700133333333344
+  ],
+  "thetaRad": -1.8806921262053588e-05,
+  "iterations": 1,
+  "outerAreaMm2": 2504.9394432672084,
+  "bboxMm": [
+   -1.999897222222222,
+   5.703005555555555,
+   61.999988888888886,
+   51.99979722222222
+  ],
+  "outerPoints": 1991,
+  "rawOuterPoints": 1525,
+  "cleanupApplied": true
+ },
+ "comb-teeth-right": {
+  "holeMm": [
+   31.773552618551562,
+   9.700133333333344
+  ],
+  "thetaRad": 1.926183176544159e-05,
+  "iterations": 1,
+  "outerAreaMm2": 2504.9430630205243,
+  "bboxMm": [
+   -1.999897222222222,
+   5.703005555555555,
+   61.999988888888886,
+   51.99979722222222
+  ],
+  "outerPoints": 2061,
+  "rawOuterPoints": 1517,
+  "cleanupApplied": true
+ },
+ "v-valley-asym": {
+  "holeMm": [
+   24.33162057385071,
+   11.50010277777778
+  ],
+  "thetaRad": 0.001033604334914251,
+  "iterations": 1,
+  "outerAreaMm2": 3098.03207552839,
+  "bboxMm": [
+   -1.999897222222222,
+   -1.999897222222222,
+   54.00004722222222,
+   61.999988888888886
+  ],
+  "outerPoints": 1752,
+  "rawOuterPoints": 1338,
+  "cleanupApplied": true
+ },
+ "small-body-plinth-right": {
+  "holeMm": [
+   12.352676502990208,
+   1.9777227858096664
+  ],
+  "thetaRad": -0.005588115773842074,
+  "iterations": 1,
+  "outerAreaMm2": 598.2806020848496,
+  "bboxMm": [
+   -1.999897222222222,
+   -2.0196527777777775,
+   25.999722222222225,
+   25.999722222222225
+  ],
+  "outerPoints": 1621,
+  "rawOuterPoints": 1259,
+  "cleanupApplied": true
+ },
+ "slope-wedge": {
+  "holeMm": [
+   30.000047810310296,
+   -1.5047154368295146
+  ],
+  "thetaRad": 0.00035398199720356436,
+  "iterations": 1,
+  "outerAreaMm2": 804.1491827801581,
+  "bboxMm": [
+   -1.999897222222222,
+   -5.501922222222222,
+   61.999988888888886,
+   13.99328333333333
+  ],
+  "outerPoints": 1240,
+  "rawOuterPoints": 955,
+  "cleanupApplied": true
+ },
+ "one-side-bridge": {
+  "holeMm": [
+   22.226103360134353,
+   -1.7998972222222067
+  ],
+  "thetaRad": 0.0017340685422303915,
+  "iterations": 1,
+  "outerAreaMm2": 2958.724110230604,
+  "bboxMm": [
+   -1.999897222222222,
+   -5.797197222222222,
+   49.9999,
+   61.999988888888886
+  ],
+  "outerPoints": 1518,
+  "rawOuterPoints": 1148,
+  "cleanupApplied": true
+ }
+}
