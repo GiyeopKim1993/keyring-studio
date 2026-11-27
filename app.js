@@ -161,12 +161,15 @@
     }
     return {mask,webs:added,cores:cores.length};
   }
-  async function processPipeline(){
+  async function processPipeline(budgetMm,budgetPass=0){
     if(!state.file)return;const s=settings();
-    // The size input is the LONG SIDE of the final cut: the silhouette is fit
-    // into the (T−2·offset) square budget box; whichever axis binds lands on it.
-    // Keyrings carry no tab, so both axes pay only the outer offset.
-    const activeHeight=s.targetHeight-2*s.offset,activeWidth=s.targetHeight-2*s.offset;
+    // The size input is the LONG SIDE OF THE FINISHED BLANK, head included:
+    // that is the part that gets cut and shipped. The head (boss, hole, neck)
+    // and the +5/-3 reinforcement are ABSOLUTE millimetre geometry added after
+    // the artwork budget, so an artwork budget of (T-2*offset) yields a blank
+    // of about T+9 mm. The overshoot is scale-invariant (all absolute mm), so
+    // the first pass measures it and one corrected re-run lands on T.
+    const activeHeight=budgetMm??(s.targetHeight-2*s.offset),activeWidth=activeHeight;
     const invalid=SETTING_IDS.map($).find(el=>el.value===''||!el.checkValidity());
     if(invalid){setStatus('설정값이 허용 범위를 벗어났습니다. 입력값을 확인하세요.','error');invalid.focus();return;}
     if(activeHeight<=10||activeWidth<=10){toast('최종 크기가 외곽 여유·탭보다 너무 작습니다.');return;}
@@ -224,6 +227,22 @@
       // golden stay byte-identical); M3 feeds this into the cut path.
       state.cutCfg=null;state.prefitLoops=null;
       state.keyringInfo=computeKeyring(outline,w,h,ppm);
+      // Land the FINISHED blank on the requested long side. The measured
+      // overshoot (head + prep, all absolute mm) is subtracted from the
+      // artwork budget and the pipeline re-runs; the residual is a contraction
+      // (~4x smaller per pass: 70.95 -> 65.29 -> 64.92 -> 65.00 on 27.png), so
+      // iterate while it exceeds the tolerance, bounded, and only items that
+      // have not converged pay for the extra pass.
+      if(state.keyringInfo&&budgetPass<3){
+        const longSide=Math.max(state.keyringInfo.outerSizeMm[0],state.keyringInfo.outerSizeMm[1]);
+        if(Math.abs(longSide-s.targetHeight)>0.05){
+          const next=activeHeight+(s.targetHeight-longSide);
+          if(next>=10){
+            setStatus(`최종 크기 보정 ${budgetPass+1}: blank ${longSide.toFixed(1)} mm → 예산 ${next.toFixed(1)} mm로 재실행…`,'busy');await sleep();
+            return await processPipeline(next,budgetPass+1);
+          }
+        }
+      }
       // M3: the head is part of the cut now. If the reinforced outer reaches
       // past the canvas (only possible when the clearance slide fires deep on
       // a narrow spire — 0/62 real images, but bounded by the 15 mm global
@@ -502,7 +521,14 @@
         const a=loop[i],b=loop[(i+1)%n];
         const y0=a[1]*ppm,y1=b[1]*ppm;
         if(y0===y1)continue;
-        edges.push({yMin:Math.min(y0,y1),yMax:Math.max(y0,y1),x0:a[0]*ppm,x1:b[0]*ppm,dir:y1>y0?1:-1});
+        // The crossing interpolation anchors xLo at yMin, so xLo must be
+        // the x of the LOWER endpoint. For a downward edge that is b,
+        // not a: anchoring x0 there mirrored every downward edge's
+        // crossings, and the mask's left flank ramped the wrong way in
+        // ~1 mm teeth against its own exact vector (measured: up to
+        // 1.8 mm off, 57 px, on 07.png of the corpus).
+        const up=y1>y0;
+        edges.push({yMin:up?y0:y1,yMax:up?y1:y0,xLo:up?a[0]*ppm:b[0]*ppm,xHi:up?b[0]*ppm:a[0]*ppm,dir:up?1:-1});
       }
     }
     if(!edges.length)return base;
@@ -526,7 +552,7 @@
       for(let i=active.length-1;i>=0;i--)if(active[i].yMax<=yc)active.splice(i,1);
       if(!active.length)continue;
       xs.length=0;
-      for(const e of active)xs.push([e.x0+(e.x1-e.x0)*((yc-e.yMin)/(e.yMax-e.yMin)),e.dir]);
+      for(const e of active)xs.push([e.xLo+(e.xHi-e.xLo)*((yc-e.yMin)/(e.yMax-e.yMin)),e.dir]);
       xs.sort((a,b)=>a[0]-b[0]);
       // Crossings closer than 1e-6 px are one vertex seen from both its edges.
       const buckets=[];
@@ -669,7 +695,19 @@
   function shiftPaths(paths,b){return CutVector.shiftLoops(paths,-b.left,-b.top);}
   // Vector cut contour when the mask is untouched by the brush; painting always
   // falls back to tracing the edited mask so edits export exactly as drawn.
-  function cutLoopsOrTrace(mask,w,h){if(state.cutLoops&&state.history.length===0&&mask===state.mask&&w===state.w&&h===state.h&&!location.search.includes('vec=0'))return state.cutLoops;return boundaryLoops(mask,w,h);}
+  // Fallback cut geometry for a mask the user has edited: the exact keyring
+  // vector no longer describes it, so the boundary is re-traced from pixels.
+  // A raw trace is a staircase — one axis-aligned segment per pixel edge.
+  // Measured on one artwork after a single brush dot placed INSIDE the
+  // silhouette (so the shape itself did not move): 113 smooth points became
+  // 4034 points, 100% axis-aligned, 87% of them 1 px long, and the perimeter
+  // inflated 207.8 → 297.4 mm. A cutter faithfully reproduces that zigzag, so
+  // the trace goes through the same RDP tolerance the vector chain uses, with
+  // a 1.5 px floor so pixel quantisation dies at low resolutions too (0.1 mm
+  // at the corpus's ~32 px/mm, 0.5 mm at a coarse 3 px/mm web image).
+  function tracedCutLoops(mask,w,h,ppm){const tolPx=Math.max(CutVector.SIMPLIFY_TOL_MM*(ppm||state.ppm||1),1.5);return boundaryLoops(mask,w,h).map(lp=>CutVector.simplifyLoop(lp,tolPx));}
+  function cutLoopsOrTrace(mask,w,h){if(state.cutLoops&&state.history.length===0&&mask===state.mask&&w===state.w&&h===state.h&&!location.search.includes('vec=0'))return state.cutLoops;
+    return tracedCutLoops(mask,w,h,state.ppm);}
   // Vectorize only the pixels a raster morphology ADDED (closing gap fills and
   // junction-blend slivers) so the vector chain matches the shipped mask
   // behaviour exactly, including its pixel-centred fill threshold.
@@ -771,7 +809,7 @@
         const mask=unpackMask(r.maskRle,r.pixels),box=cropBoxFor(mask,r.w,r.h);
         const full=await canvasFromBlob(r.artBlob,r.w,r.h);
         const artwork=cropCanvas(full,box);
-        const cutPaths=shiftPaths(r.cutLoops&&!(r.history&&r.history.length)?r.cutLoops:boundaryLoops(mask,r.w,r.h),box),whitePaths=shiftPaths(r.whitePaths,box);
+        const cutPaths=shiftPaths(r.cutLoops&&!(r.history&&r.history.length)?r.cutLoops:tracedCutLoops(mask,r.w,r.h,r.ppm),box),whitePaths=shiftPaths(r.whitePaths,box);
         if(!cutPaths.length||!whitePaths.length)continue;
         // Compress once, then release the canvas: batch rows otherwise keep one
         // full-res canvas per design alive for the whole session.

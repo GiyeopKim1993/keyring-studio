@@ -172,3 +172,43 @@ test('computeKeyring turns a pixel mask into mm head geometry', () => {
   })();
   assert.ok(dev <= 0.1 + 1e-9, `RDP deviation ${dev} exceeds the 0.1 mm tolerance`);
 });
+
+test('downward edges rasterize where the vector says, not mirrored', () => {
+  // Regression: the scanline fill anchored every edge's x0 at yMin, but on a
+  // DOWNWARD edge the lower endpoint is b, so its crossings were mirrored
+  // about the edge. On 07.png of the corpus the mask's left flank ramped the
+  // wrong way in ~1 mm teeth (up to 57 px / 1.8 mm off its own exact vector),
+  // which is what a traced export then shipped as a zigzag cut line.
+  // A quad with four slanted edges puts both orientations on both flanks.
+  const ppm = 20, w = 70 * ppm, h = 90 * ppm;
+  const quad = [[20, 20], [40, 24], [44, 60], [16, 56]];
+  const keep = (l, d) => K.keepLargest(K.offsetPaths(l, d, C));
+  const bal = K.balance(keep(keep([quad], K.PREP_EXPAND_MM), -K.PREP_SHRINK_MM)[0], C);
+  const out = D.rasterizeKeyring(new Uint8Array(w * h), w, h, { outer: bal.outerPath, holePath: bal.holePath }, ppm);
+
+  const crossings = (loop, y) => {
+    const xs = [];
+    for (let i = 0; i < loop.length; i++) {
+      const a = loop[i], b = loop[(i + 1) % loop.length];
+      if ((a[1] <= y && y < b[1]) || (b[1] <= y && y < a[1])) {
+        xs.push(a[0] + (b[0] - a[0]) * ((y - a[1]) / (b[1] - a[1])));
+      }
+    }
+    return xs.sort((p, q) => p - q);
+  };
+
+  let checked = 0;
+  for (let yMm = 34; yMm <= 50; yMm += 0.5) {
+    const xs = crossings(bal.outerPath, yMm);
+    if (xs.length !== 2) continue; // mid-body rows: the two slanted flanks only
+    const row = Math.floor(yMm * ppm);
+    let left = Infinity, right = -1;
+    for (let x = 0; x < w; x++) if (out[row * w + x]) { if (x < left) left = x; right = x; }
+    assert.ok(left < right, `row ${row} has material`);
+    const wantL = Math.ceil(xs[0] * ppm - 0.5), wantR = Math.floor(xs[1] * ppm - 0.5);
+    assert.ok(Math.abs(left - wantL) <= 1, `row ${row}: left ${left} px vs vector ${wantL} px`);
+    assert.ok(Math.abs(right - wantR) <= 1, `row ${row}: right ${right} px vs vector ${wantR} px`);
+    checked++;
+  }
+  assert.ok(checked >= 20, `enough mid-body rows checked (${checked})`);
+});

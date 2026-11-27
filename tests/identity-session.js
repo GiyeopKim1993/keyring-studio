@@ -13,6 +13,21 @@
 const { boot, fakeFile } = require('./harness.js');
 
 const settle = (window, ms) => new Promise((r) => window.setTimeout(r, ms));
+// Plain sleeps calibrated to the old one-pass pipeline race the size
+// correction (the blank is measured, then the pipeline re-runs once on the
+// corrected budget). Waits that mean "the batch/pipeline finished" therefore
+// poll the status line instead of guessing a duration; short races keep
+// sleeping so mid-run interleavings still happen where the test wants them.
+async function settleDone(w, cap) {
+  const t0 = Date.now();
+  for (;;) {
+    await new Promise((r) => w.setTimeout(r, 25));
+    const st = w.document.getElementById('pipelineStatus')?.textContent || '';
+    const busy = w.document.body.dataset.busy;
+    if (!busy && (/^배치 완료/.test(st) || /처리 완료|이미지 준비 완료|실패/.test(st))) return;
+    if (Date.now() - t0 > cap) return;
+  }
+}
 const text = (window, id) => { const el = window.document.getElementById(id); return el ? el.textContent : null; };
 const val = (window, id) => { const el = window.document.getElementById(id); return el ? el.value : null; };
 const disabled = (window, id) => { const el = window.document.getElementById(id); return el ? el.disabled : null; };
@@ -61,7 +76,7 @@ async function runSession() {
   input.dispatchEvent(new window.Event('change', { bubbles: true }));
   await settle(window, 400);
   click(window, 'batchProcessBtn');
-  await settle(window, 4000);
+  await settleDone(window, 15000);
 
   const fp = {};
   fp.batchHead = text(window, 'batchQueueBar') && doc.querySelector('#batchQueueBar .batch-head span')
@@ -97,13 +112,13 @@ async function runSession() {
   await settle(window, 60);
   fp.dirty = { status: text(window, 'pipelineStatus'), exports: ['pdfBtn', 'svgBtn', 'pngBtn', 'jsonBtn'].map((id) => disabled(window, id)), keyringInfo: text(window, 'keyringInfo') };
   click(window, 'processBtn');
-  await settle(window, 2500);
+  await settle(window, 5500);
   fp.rerun = itemSnapshot(window);
   fp.rerun.status = text(window, 'pipelineStatus');
 
   // Nesting sheet over the two stored results.
   click(window, 'nestingPreviewBtn');
-  await settle(window, 1500);
+  await settle(window, 3300);
   fp.nesting = {
     status: text(window, 'nestingStatus'),
     summary: text(window, 'nestSummaryText'),

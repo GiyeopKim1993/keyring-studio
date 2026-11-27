@@ -7,6 +7,21 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { boot, fakeFile } = require('./harness.js');
 const settle = (w, ms = 60) => new Promise((r) => w.setTimeout(r, ms));
+// Plain sleeps calibrated to the old one-pass pipeline race the size
+// correction (the blank is measured, then the pipeline re-runs once on the
+// corrected budget). Waits that mean "the batch/pipeline finished" therefore
+// poll the status line instead of guessing a duration; short races keep
+// sleeping so mid-run interleavings still happen where the test wants them.
+async function settleDone(w, cap) {
+  const t0 = Date.now();
+  for (;;) {
+    await new Promise((r) => w.setTimeout(r, 25));
+    const st = w.document.getElementById('pipelineStatus')?.textContent || '';
+    const busy = w.document.body.dataset.busy;
+    if (!busy && (/^배치 완료/.test(st) || /처리 완료|이미지 준비 완료|실패/.test(st))) return;
+    if (Date.now() - t0 > cap) return;
+  }
+}
 
 async function loadBatch(window, bitmaps, specs) {
   const files = specs.map((spec, i) => {
@@ -44,7 +59,7 @@ test('a failing toBlob on one item does not abort the rest of the batch', async 
   };
 
   window.document.getElementById('batchProcessBtn').dispatchEvent(new window.Event('click'));
-  await settle(window, 8000);
+  await settleDone(window, 25000);
   proto.toBlob = realToBlob;
 
   const done = window.document.querySelectorAll('.batch-item.done').length;
@@ -55,7 +70,7 @@ test('a failing createImageBitmap leaves the editor in a consistent state', asyn
   const { window, bitmaps } = boot();
   await loadBatch(window, bitmaps, SPECS(2));
   window.document.getElementById('batchProcessBtn').dispatchEvent(new window.Event('click'));
-  await settle(window, 6000);
+  await settleDone(window, 20000);
 
   const real = window.createImageBitmap;
   window.createImageBitmap = async () => { throw new Error('decode failed'); };
@@ -90,11 +105,11 @@ test('reloading files mid-batch cannot write into the new batch', async () => {
 
   // The old run must stop now, not keep churning through the old file list.
   const before = window.__outline.batchStore.writes;
-  await settle(window, 3000);
+  await settle(window, 6600);
   const after = window.__outline.batchStore.writes;
   assert.equal(after, before, 'the superseded run stopped writing results');
 
-  await settle(window, 10000);
+  await settleDone(window, 30000);
   const buttons = Array.from(window.document.querySelectorAll('[data-batch-index]'));
   assert.equal(buttons.length, 2, 'the list shows the new batch only');
   buttons.forEach((b, i) => assert.equal(b.getAttribute('title'), fresh[i].name,
@@ -117,7 +132,7 @@ test('an aborted run leaves no stale results and the app stays usable', async ()
   const input = window.document.getElementById('fileInput');
   Object.defineProperty(input, 'files', { value: fresh, configurable: true });
   input.dispatchEvent(new window.Event('change'));
-  await settle(window, 10000);
+  await settleDone(window, 30000);
 
   // Nothing from the old run may survive into the new list.
   const items = Array.from(window.document.querySelectorAll('[data-batch-index]'));
@@ -145,7 +160,7 @@ test('a click storm during a long batch never produces NaN or undefined', async 
     assert.ok(!/undefined|NaN/.test(text), `consistent mid-storm at k=${k}: ${text}`);
     await settle(window, 80);
   }
-  await settle(window, 9000);
+  await settleDone(window, 28000);
 
   assert.match(head(window), /4\/4 처리 완료/, `all items landed: ${head(window)}`);
 });
@@ -157,7 +172,7 @@ test('pressing process twice does not double-run the batch', async () => {
   btn.dispatchEvent(new window.Event('click'));
   btn.dispatchEvent(new window.Event('click'));
   btn.dispatchEvent(new window.Event('click'));
-  await settle(window, 8000);
+  await settleDone(window, 25000);
   assert.match(head(window), /2\/2 처리 완료/, `one clean run: ${head(window)}`);
 });
 

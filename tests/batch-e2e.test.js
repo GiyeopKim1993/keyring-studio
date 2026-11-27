@@ -13,6 +13,21 @@ const assert = require('node:assert/strict');
 const { boot, fakeFile } = require('./harness.js');
 
 const settle = (window, ms = 60) => new Promise((r) => window.setTimeout(r, ms));
+// Plain sleeps calibrated to the old one-pass pipeline race the size
+// correction (the blank is measured, then the pipeline re-runs once on the
+// corrected budget). Waits that mean "the batch/pipeline finished" therefore
+// poll the status line instead of guessing a duration; short races keep
+// sleeping so mid-run interleavings still happen where the test wants them.
+async function settleDone(w, cap) {
+  const t0 = Date.now();
+  for (;;) {
+    await new Promise((r) => w.setTimeout(r, 25));
+    const st = w.document.getElementById('pipelineStatus')?.textContent || '';
+    const busy = w.document.body.dataset.busy;
+    if (!busy && (/^배치 완료/.test(st) || /처리 완료|이미지 준비 완료|실패/.test(st))) return;
+    if (Date.now() - t0 > cap) return;
+  }
+}
 
 async function loadBatch(window, bitmaps, specs) {
   const files = specs.map((spec, i) => {
@@ -110,7 +125,7 @@ test('a tab click during batch processing does not misroute results', async () =
     if (btn && !btn.disabled) btn.dispatchEvent(new window.Event('click'));
     await settle(window, 40);
   }
-  await settle(window, 6000);
+  await settleDone(window, 20000);
 
   const bar = window.document.getElementById('batchQueueBar');
   const done = bar.querySelectorAll('.batch-item.done').length;
@@ -131,7 +146,7 @@ test('batch results keep one name per slot after a mid-run tab click', async () 
   await settle(window, 30);
   const second = batchButtons(window)[1];
   if (second && !second.disabled) second.dispatchEvent(new window.Event('click'));
-  await settle(window, 2000);
+  await settle(window, 4400);
 
   // Every slot's result title must match its own file, never its neighbour's.
   const buttons = batchButtons(window);
@@ -153,7 +168,7 @@ test('rapid tab clicks cannot save one item\'s white onto another', async () => 
   ]);
 
   window.document.getElementById('batchProcessBtn').dispatchEvent(new window.Event('click'));
-  await settle(window, 6000);
+  await settleDone(window, 20000);
 
   const info = () => window.document.getElementById('whiteInfo').textContent;
   const click = (i) => {

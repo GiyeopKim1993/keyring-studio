@@ -7,9 +7,9 @@
  ],
  "items": [
   {
-   "whiteInfo": "화이트 면적 1436.64 mm² · 작은 섬 0개 제거.",
+   "whiteInfo": "화이트 면적 1185.92 mm² · 작은 섬 0개 제거.",
    "metricStatus": "PASS",
-   "metricSize": "24.4 × 61.0 mm",
+   "metricSize": "22.2 × 55.5 mm",
    "metricComponents": "1",
    "metricHoles": "0",
    "metricWebs": "0",
@@ -31,7 +31,7 @@
   {
    "whiteInfo": "화이트 면적 635.01 mm² · 작은 섬 0개 제거.",
    "metricStatus": "PASS",
-   "metricSize": "61.0 × 38.8 mm",
+   "metricSize": "61.0 × 44.4 mm",
    "metricComponents": "1",
    "metricHoles": "0",
    "metricWebs": "0",
@@ -79,14 +79,14 @@
   "keyringInfo": "다시 실행 필요"
  },
  "rerun": {
-  "whiteInfo": "화이트 면적 588.65 mm² · 작은 섬 0개 제거.",
+  "whiteInfo": "화이트 면적 635.01 mm² · 작은 섬 0개 제거.",
   "metricStatus": "PASS",
-  "metricSize": "59.0 × 37.5 mm",
+  "metricSize": "61.0 × 44.4 mm",
   "metricComponents": "1",
   "metricHoles": "0",
   "metricWebs": "0",
-  "keyringInfo": "구멍 (45.39, 17.95) mm · 회전 -0.006° · 반복 1회 · 브리지 2개",
-  "keyringMeta": "외곽 63.0 × 47.0 mm · 면적 2271.4 mm² · 구멍 r1.5 mm(주변 재료 2.41 mm) · 보스 r3.5 mm · 목 폭 10 mm · 상단 여유 6 mm",
+  "keyringInfo": "구멍 (47.01, 18.68) mm · 회전 -0.008° · 반복 1회 · 브리지 2개",
+  "keyringMeta": "외곽 65.0 × 48.3 mm · 면적 2398.5 mm² · 구멍 r1.5 mm(주변 재료 2.41 mm) · 보스 r3.5 mm · 목 폭 10 mm · 상단 여유 6 mm",
   "outputName": "stand-b",
   "tint": {
    "value": "40",
@@ -102,7 +102,7 @@
   "status": "처리 완료 · 브러시/지우개로 직접 수정할 수 있습니다."
  },
  "nesting": {
-  "status": "행 1개 [2개·끝 92.8] · 배치 2/2 · 점유율 4.1% · 사용 높이 70.4 mm",
+  "status": "행 1개 [2개·끝 92.7] · 배치 2/2 · 점유율 4.0% · 사용 높이 64.9 mm",
   "summary": "400 × 300 mm",
   "editStepHidden": false,
   "hasPreviewSvg": true,
