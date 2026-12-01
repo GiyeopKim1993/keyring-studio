@@ -999,8 +999,16 @@ function packNesting(items, options = {}) {
   }
 
   for (const b of pool) {
-    const wide = b.variants.some((v) => v.widthMm > usableWidth + EPS);
-    unplaced.push({ name: b.item.name, _idx: b.index, widthMm: b.srcW, heightMm: b.srcH, reason: wide ? 'sheet-size' : 'sheet-full' });
+    // Only a piece that cannot fit the frame in ANY variant stops the
+    // multi-sheet loop. Under a rotating policy a leftover whose upright
+    // variant fits a narrow sheet (while its turned variant overruns it)
+    // belongs on the next sheet, not in the unplaced bin: labelling those
+    // 'sheet-size' made packSheets give up with pieces still placeable (on the
+    // standi site 150x500 abandoned 5 of 12). Under the keyring default the
+    // piece has one variant, so this also catches the too-tall case the old
+    // width-only test reported as 'sheet-full'.
+    const fits = b.variants.some((v) => v.widthMm <= usableWidth + EPS && v.heightMm <= usableHeight + EPS);
+    unplaced.push({ name: b.item.name, _idx: b.index, widthMm: b.srcW, heightMm: b.srcH, reason: fits ? 'sheet-full' : 'sheet-size' });
   }
 
   for (const p of placements) p.matrix = placementMatrix(p);

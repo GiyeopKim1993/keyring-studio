@@ -25,7 +25,9 @@ const js = scripts.join('\n');
 
 // Classes the scripts put on elements at runtime (classList or innerHTML).
 const RUNTIME_CLASSES = new Set(['active', 'done', 'hidden', 'show', 'dragover', 'has-image', 'dragging', 'nest-svg', 'err',
-  'busy', 'error', 'batch-head', 'batch-items', 'batch-item', 'nest-sheet']);
+  'busy', 'error', 'batch-head', 'batch-items', 'batch-item', 'nest-sheet',
+  // sheet-size comparison table (paintCompareTable builds it from a template)
+  'cmp-table', 'cmp-row', 'cmp-row-best', 'cmp-tag', 'cmp-best', 'cmp-apply', 'cmp-applied', 'cmp-note']);
 
 const htmlIds = [...html.matchAll(/\sid="([^"]+)"/g)].map((m) => m[1]);
 const htmlClasses = new Set([...html.matchAll(/\sclass="([^"]+)"/g)].flatMap((m) => m[1].split(/\s+/).filter(Boolean)));

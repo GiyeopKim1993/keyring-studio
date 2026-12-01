@@ -85,6 +85,11 @@
           <h3 class="group-title">시트</h3>
           <div class="setting-row"><label>시트 크기</label><div class="input-pair sheet-size"><input id="sheetW" type="number" min="50" max="2000" step="1" value="400" aria-label="시트 가로"/><b>×</b><input id="sheetH" type="number" min="50" max="2000" step="1" value="300" aria-label="시트 세로"/><span>mm</span></div></div>
           <div class="setting-row"><label for="sheetGap">개체 간격</label><div class="input-with-unit"><input id="sheetGap" type="number" min="0" max="10" step="0.05" value="0.25"/><span>mm</span></div></div>
+          <!-- Off by default: a turned sheet never turns the artwork (the hole-up
+               policy holds), but it hands the press a page whose long edge runs
+               the other way, and a driver set to fit-the-paper rotates that page
+               into a keyring whose hole points sideways. Opt in knowingly. -->
+          <label class="check-row" for="sheetAutoTurn"><input id="sheetAutoTurn" type="checkbox" /> 같은 대지 90° 회전도 자동 시도 <span class="micro-note-inline">인쇄 방향 바뀜 · 기본 off</span></label>
           <details class="advanced"><summary>배치 탐색 <span class="micro-note-inline">전략 실험</span></summary>
             <div class="setting-row"><label for="packOrder">배치 순서</label>
               <select id="packOrder" class="field-control">
@@ -213,9 +218,11 @@
             <h3>2 · 배치</h3>
             <div class="nesting-buttons">
               <button id="nestingPreviewBtn" type="button">자동 배치</button>
+              <button id="nestCompareBtn" type="button">대지 효율 비교</button>
               <button id="nestingPdfBtn" type="button" class="export-primary">시트 PDF 저장</button>
             </div>
             <p id="nestingStatus" class="micro-note" aria-live="polite"></p>
+            <div id="nestCompareBox" class="nest-compare" hidden></div>
           </div>
 
           <div class="nest-step" id="nestEditStep" hidden>

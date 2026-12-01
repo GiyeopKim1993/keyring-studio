@@ -106,6 +106,9 @@ for (const [label, shape, targetHeight] of [
   ['wide, width binds the long side', { name: 'wide.png', w: 620, h: 300, inset: 24 }, 65],
   ['portrait at a small size', { name: 'tall40.png', w: 300, h: 620, inset: 24 }, 40],
   ['near-square at a large size', { name: 'square.png', w: 420, h: 460, inset: 30 }, 100],
+  // Big enough for the low-resolution size probe to engage (>=240 px on the
+  // constrained axis at 1/3 resolution), so the probe path is contract-held too.
+  ['portrait at print resolution (probe path)', { name: 'tall-hires.png', w: 1200, h: 2400, inset: 60 }, 65],
 ]) {
   test(`the finished blank lands on the requested long side — ${label}`, async () => {
     const { kr } = await processShape({ ...shape, targetHeight });
@@ -127,5 +130,33 @@ for (const [label, shape, targetHeight] of [
     assert.equal(kr.holeRadiusMm, 1.5, 'hole radius stays 1.5 mm');
     assert.equal(kr.bossRadiusMm, 3.5, 'boss radius stays 3.5 mm');
     assert.ok(kr.converged, 'the head balance still converges');
+  });
+}
+
+for (const [label, shape] of [
+  ['portrait artwork', { name: 'rot-tall.png', w: 300, h: 620, inset: 24 }],
+  ['wide artwork', { name: 'rot-wide.png', w: 620, h: 300, inset: 24 }],
+  ['very wide artwork', { name: 'rot-vwide.png', w: 760, h: 260, inset: 24 }],
+]) {
+  test(`conversion never rotates: ${label} keeps its own axes`, async () => {
+    // Standing rule (2026-11-28): the conversion fits the requested long side
+    // but must not rotate the artwork. The long-side rule only picks the
+    // SCALE (which of the artwork's own axes binds the budget); the head is
+    // added at the artwork's given top. balance() moves the hole along x so
+    // the piece hangs level and REPORTS the residual tilt — it never applies
+    // a rotation. Lock all of that: the blank's long axis must stay the
+    // artwork's long axis, and the hole must sit in the top band of the blank
+    // (a 90-degree rotation would put it on a side edge instead).
+    const { kr } = await processShape({ ...shape, targetHeight: 65 });
+    const [bw, bh] = kr.outerSizeMm;
+    const artWide = shape.w > shape.h;
+    assert.equal(
+      bw > bh, artWide,
+      `blank long axis ${bw > bh ? 'width' : 'height'} vs artwork ${artWide ? 'width' : 'height'} (${bw.toFixed(1)} x ${bh.toFixed(1)})`
+    );
+    const [hx, hy] = kr.holeCenterMm;
+    assert.ok(hy < 0.5 * bh, `hole sits in the top half (y=${hy.toFixed(1)} of ${bh.toFixed(1)} mm)`);
+    assert.ok(hx > 0.15 * bw && hx < 0.85 * bw, `hole stays off the side edges (x=${hx.toFixed(1)} of ${bw.toFixed(1)} mm)`);
+    assert.ok(Math.abs(kr.thetaRad) <= 0.01, `reported hang tilt stays within the balance tolerance (${kr.thetaRad})`);
   });
 }

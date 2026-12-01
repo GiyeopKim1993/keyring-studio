@@ -13,7 +13,7 @@
     metricStatus:$('metricStatus'),metricSize:$('metricSize'),metricComponents:$('metricComponents'),metricHoles:$('metricHoles'),metricWebs:$('metricWebs'),
     modeSingle:$('modeSingle'),modeSheet:$('modeSheet'),singleExportBox:$('singleExportBox'),sheetExportBox:$('sheetExportBox'),expoSummary:$('expoSummary')
   };
-  const state={file:null,sourceBitmap:null,artCanvas:null,overlayCanvas:null,w:0,h:0,ppm:0,artMask:null,whitePaths:[],whiteAreaMm2:0,autoMask:null,mask:null,tool:'brush',painting:false,lastPoint:null,history:[],metrics:null,cutLoops:null,cutVectorInfo:null,sourceName:'',cursor:null,dirty:false,customFileName:false,busy:false,loadVersion:0,showArt:true,showWhite:true,showCut:true,flipX:false};
+  const state={file:null,sourceBitmap:null,artCanvas:null,overlayCanvas:null,w:0,h:0,ppm:0,artMask:null,whitePaths:[],whiteAreaMm2:0,autoMask:null,mask:null,maskSlot:-1,tool:'brush',painting:false,lastPoint:null,history:[],metrics:null,cutLoops:null,cutVectorInfo:null,sourceName:'',cursor:null,dirty:false,customFileName:false,busy:false,loadVersion:0,showArt:true,showWhite:true,showCut:true,flipX:false};
   let batchFiles=[],batchBusy=false;
   // Default white density for single mode and for batch items not yet given
   // their own; once processed, each work-list object carries its whiteTint.
@@ -803,7 +803,10 @@
       items.push(pdf);
     }
     if(batchFiles.length>1){
-      if(batchStore.active>=0&&state.mask)await saveBatchInto(batchStore.active);
+      // Guarded like every other "save the active slot": collecting during the
+      // restore window would otherwise stamp the last processed design into the
+      // slot being restored, and the sheets would nest a duplicate.
+      if(stateBelongsToActive())await saveBatchInto(batchStore.active);
       for(let i=0;i<batchFiles.length;i++){
         const r=batchStore.get(i);if(!r||!r.maskRle)continue;
         const mask=unpackMask(r.maskRle,r.pixels),box=cropBoxFor(mask,r.w,r.h);
@@ -847,6 +850,9 @@
     extraBases:0,
     rotPolicy:$('rotPolicy')?.value==='hole-up-flip'||$('rotPolicy')?.value==='long-side'?$('rotPolicy').value:'hole-up',
     order:['size-desc','size-asc','auto'].includes($('packOrder')?.value)?$('packOrder').value:'auto',
+    // Sheet turn is opt-in here (see packJobForSize): turning the page never
+    // turns the artwork, but it can make a print driver rotate the product.
+    autoTurn:$('sheetAutoTurn')?.checked===true,
     absorbLastSheet:$('packAbsorb')?.checked===true,
     ...(PACK_PRECISION[$('packPrecision')?.value||'standard']||{}),
   };}
@@ -864,24 +870,137 @@
     }
     return `시트 ${packed.sheets.length}개 · `+packed.sheets.map((s,i)=>`${i+1}: ${nestingSummary(s.result,s.subset.length)}`).join(' / ')+tail;
   }
+  // ---------------------------------------------------------------- sheet size
+  // The operator picks the sheet; the press does not care which way round it is
+  // fed. Candidates are measured, not guessed: the same job is packed into the
+  // house default, the typed size and each of those turned 90 degrees, and the
+  // table shows sheets, placed/total, product coverage, bases and time with a
+  // recommendation and a one-click apply. Nothing switches by itself - applying
+  // is a click, because a sheet size is a decision about paper stock.
+  let lastCompare=null;
+  function compareCandidates(base){
+    const cands=[];
+    const push=(w,h,tag,rotated,isDefault)=>{
+      w=Math.round(w);h=Math.round(h);
+      if(!(w>0&&h>0)||cands.some(c=>c.w===w&&c.h===h))return;
+      cands.push({w,h,tag,rotated:!!rotated,isDefault:!!isDefault});
+    };
+    push(400,300,'기본',false,true);
+    push(base.sheetWidthMm,base.sheetHeightMm,'입력');
+    push(300,400,'기본 회전',true);
+    push(base.sheetHeightMm,base.sheetWidthMm,'입력 회전',true);
+    return cands;
+  }
+  // Ties break towards the sheet the press already knows: unturned first, house
+  // default next. Pack time is last on purpose - it is measurement noise.
+  const TURN_COV_MARGIN=0.01;
+  function jobScore(packed,w,h){
+    const placed=packed.sheets.reduce((a,sh)=>a+sh.result.placements.length,0);
+    const area=packed.sheets.reduce((a,sh)=>a+sh.result.placements.reduce((x,pl)=>x+pl.widthMm*pl.heightMm,0),0);
+    return {unplaced:packed.unplaced.length,sheets:packed.sheets.length,placed,cov:packed.sheets.length?area/(packed.sheets.length*w*h):0};
+  }
+  // Keyring turns are opt-in, standi turns are not. Turning the SHEET never
+  // turns the artwork inside it - the hole-up policy holds either way - but it
+  // does hand the press a page whose long edge runs the other way, and a driver
+  // set to "fit to paper" rotates that page, shipping a keyring whose hole
+  // points sideways. That is the irreversible mistake this site's rotation
+  // policy exists to prevent, so the checkbox starts unchecked and the
+  // comparison table stays the explicit way to try a turned sheet.
+  function packJobForSize(items,opts){
+    const plain=window.OutlineNesting.packSheets(items,opts);
+    if(opts.autoTurn!==true)return {packed:plain,turned:false,w:opts.sheetWidthMm,h:opts.sheetHeightMm};
+    const turned=window.OutlineNesting.packSheets(items,{...opts,sheetWidthMm:opts.sheetHeightMm,sheetHeightMm:opts.sheetWidthMm});
+    const a=jobScore(plain,opts.sheetWidthMm,opts.sheetHeightMm);
+    const b=jobScore(turned,opts.sheetHeightMm,opts.sheetWidthMm);
+    // Lexicographic, like the comparison table: unplaced first, then sheets,
+    // then coverage. Comparing sheet counts on its own lets a turn that places
+    // NOTHING win, because an empty pack reports zero sheets - a 60x70 keyring
+    // sheet turned to 70x60 fits no 65 mm blank at all and was chosen over the
+    // typed frame that placed all six.
+    const turnWins=b.unplaced<a.unplaced
+      ||(b.unplaced===a.unplaced&&(b.sheets<a.sheets
+        ||(b.sheets===a.sheets&&b.cov>=a.cov+TURN_COV_MARGIN)));
+    return turnWins?{packed:turned,turned:true,w:opts.sheetHeightMm,h:opts.sheetWidthMm}
+      :{packed:plain,turned:false,w:opts.sheetWidthMm,h:opts.sheetHeightMm};
+  }
+  function compareRank(r){return [r.unplaced>0?1:0,r.unplaced,r.sheets,-r.coverage,r.rotated?1:0,r.isDefault?0:1,r.ms];}
+  async function compareSheetSizes(){
+    const box=$('nestCompareBox'),btn=$('nestCompareBtn');
+    try{
+      setStatus('대지 후보 비교 계산 중…','busy');
+      if(btn)btn.disabled=true;
+      const items=await collectNestingItems();
+      const base=nestingOptions();
+      const rows=[];
+      for(const c of compareCandidates(base)){
+        const t0=performance.now();
+        const packed=window.OutlineNesting.packSheets(items,{...base,autoTurn:false,sheetWidthMm:c.w,sheetHeightMm:c.h});
+        const ms=performance.now()-t0;
+        const placed=packed.sheets.reduce((a,sh)=>a+sh.result.placements.length,0);
+        const bases=packed.sheets.reduce((a,sh)=>a+sh.result.bases.length,0);
+        const itemArea=packed.sheets.reduce((a,sh)=>a+sh.result.placements.reduce((x,p)=>x+p.widthMm*p.heightMm,0),0);
+        rows.push({...c,sheets:packed.sheets.length,placed,total:items.length,bases,ms,
+          unplaced:packed.unplaced.length,
+          coverage:packed.sheets.length?itemArea/(packed.sheets.length*c.w*c.h):0});
+      }
+      const best=[...rows].sort((a,b)=>{const ra=compareRank(a),rb=compareRank(b);
+        for(let i=0;i<ra.length;i++){if(ra[i]!==rb[i])return ra[i]-rb[i];}})[0];
+      lastCompare={rows,best,applied:null};
+      paintCompareTable();
+      const line=`대지 비교 완료 · 추천 ${best.w}×${best.h} mm · 시트 ${best.sheets}개`;
+      setStatus(line);
+      const nestLine=$('nestingStatus');
+      if(nestLine)nestLine.textContent=line;
+    }catch(e){
+      console.error(e);
+      lastCompare=null;
+      if(box)box.hidden=true;
+      toast(e.message||String(e));
+    }finally{if(btn)btn.disabled=false;}
+  }
+  function paintCompareTable(){
+    const box=$('nestCompareBox');if(!box||!lastCompare)return;
+    const {rows,best,applied}=lastCompare;
+    box.hidden=false;
+    box.innerHTML='<table class="cmp-table"><thead><tr><th>대지 (mm)</th><th>시트</th><th>배치</th><th>커버리지</th><th>베이스</th><th>시간</th><th></th></tr></thead><tbody>'
+      +rows.map(r=>{
+        const isBest=best&&r.w===best.w&&r.h===best.h;
+        return `<tr class="cmp-row${isBest?' cmp-row-best':''}">`
+          +`<td>${r.w} × ${r.h}<span class="cmp-tag">${escapeHtml(r.tag)}</span>${isBest?'<span class="cmp-best">추천</span>':''}</td>`
+          +`<td>${r.sheets}</td><td>${r.placed}/${r.total}${r.unplaced?` · 미배치 ${r.unplaced}`:''}</td>`
+          +`<td>${(r.coverage*100).toFixed(1)}%</td><td>${r.bases}</td><td>${(r.ms/1000).toFixed(1)}s</td>`
+          +`<td>${applied===`${r.w}x${r.h}`?'<span class="cmp-applied">적용됨</span>'
+            :`<button type="button" class="ghost-button small cmp-apply" data-w="${r.w}" data-h="${r.h}">적용</button>`}</td></tr>`;
+      }).join('')
+      +'</tbody></table><p class="micro-note cmp-note">추천 = 미배치 0 → 시트 수 최소 → 상품 커버리지 최고(동률이면 회전 없는 기본 방향). 커버리지는 상품 면적/대지 면적입니다. 회전 대지를 적용하면 PDF 페이지 방향이 바뀝니다 — 키링 구멍은 시트 기준 위쪽이지만 인쇄 드라이버가 "용지에 맞춰 회전"이면 제품이 돌아갈 수 있으니 인쇄 설정을 확인하세요.</p>';
+    box.querySelectorAll('.cmp-apply').forEach(b=>b.addEventListener('click',()=>applyCompareSize(Number(b.dataset.w),Number(b.dataset.h))));
+  }
+  function applyCompareSize(w,h){
+    const W=$('sheetW'),H=$('sheetH');
+    if(W)W.value=String(w);
+    if(H)H.value=String(h);
+    if(lastCompare)lastCompare.applied=`${w}x${h}`;
+    paintCompareTable();
+    previewNesting();
+  }
   async function previewNesting(){
     const status=$('nestingStatus'),info=$('nestSummaryText');
     try{
       setStatus('네스팅 배치 계산 중…','busy');
       const items=await collectNestingItems();
-      const packed=window.OutlineNesting.packSheets(items,nestingOptions());
+      const job=packJobForSize(items,nestingOptions());
+      const packed=job.packed;
       if(!packed.sheets.length)throw new Error('시트에 배치할 수 있는 이미지가 없습니다.');
       const baseGeometry=window.OutlineNestingGeometry.createBaseGeometry(BASE_SLIT_TOLERANCE_MM);
       lastNesting={
-        sheets:packed.sheets.map(s=>({...s,edited:false,baseGeometry,
+        sheets:packed.sheets.map(s=>({...s,edited:false,baseGeometry,size:{w:job.w,h:job.h},
           labels:s.subset.map(it=>it.name),
           thumbnails:s.subset.map(it=>it.thumb||thumbnailDataUrl(it.artwork,160))})),
         unplaced:packed.unplaced,active:0
       };
       nestSelection=null;nestDrag=null;
       $('nestEditStep')?.removeAttribute('hidden');
-      const opt=nestingOptions();
-      info.textContent=`${opt.sheetWidthMm} × ${opt.sheetHeightMm} mm`+(packed.sheets.length>1?` · 시트 ${packed.sheets.length}개`:'');
+      info.textContent=`${job.w} × ${job.h} mm${job.turned?' · 대지 회전 적용':''}`+(packed.sheets.length>1?` · 시트 ${packed.sheets.length}개`:'');
       drawNestingPreview();
       const text=nestingStatusText(packed);
       status.textContent=text;
@@ -896,8 +1015,12 @@
       const items=await collectNestingItems();
       // The previewed sheets win when they exist: the operator may have moved,
       // rotated or deleted items and added bases after the automatic pass.
-      const packed=(lastNesting&&lastNesting.sheets)?{sheets:lastNesting.sheets,unplaced:lastNesting.unplaced||[]}
-        :window.OutlineNesting.packSheets(items,nestingOptions());
+      let packed;
+      if(lastNesting&&lastNesting.sheets)packed={sheets:lastNesting.sheets,unplaced:lastNesting.unplaced||[]};
+      else{
+        const job=packJobForSize(items,nestingOptions());
+        packed={sheets:job.packed.sheets.map(sh=>({...sh,size:{w:job.w,h:job.h}})),unplaced:job.packed.unplaced};
+      }
       if(!packed.sheets.length)throw new Error('시트에 배치할 수 있는 이미지가 없습니다.');
       const tolerance=BASE_SLIT_TOLERANCE_MM;
       const g=window.OutlineNestingGeometry.createBaseGeometry(tolerance);
@@ -913,8 +1036,11 @@
         // collision test assumed it.
         const sheetItems=sheet.result.placements.map(p=>{const shift=p.outlineShift||[0,0],src=sheet.subset[p._idx];return {...src,cutPaths:CutVector.shiftLoops(src.cutPaths,shift[0],shift[1]),whitePaths:CutVector.shiftLoops(src.whitePaths,shift[0],shift[1]),xMm:p.xMm,yMm:p.yMm,widthMm:p.sourceWidthMm,heightMm:p.sourceHeightMm,rot:p.rot};});
         const bases=sheet.result.bases.map(b=>({xMm:b.xMm,yMm:b.yMm,outer:g.outer,slit:g.slit}));
-        const blob=await OutlinePDF.createSheet({sheetWidthMm:opt.sheetWidthMm,sheetHeightMm:opt.sheetHeightMm,items:sheetItems,bases,whiteName:names.white,cutName:names.cut,whiteTint:tintDefault});
-        saved.push(`${stem}-nesting-${opt.sheetWidthMm}x${opt.sheetHeightMm}-s${si+1}.pdf`);
+        // A sheet keeps the frame it was packed in: a turned job must not be
+        // squeezed back into the unturned page on export.
+        const sz=sheet.size||{w:opt.sheetWidthMm,h:opt.sheetHeightMm};
+        const blob=await OutlinePDF.createSheet({sheetWidthMm:sz.w,sheetHeightMm:sz.h,items:sheetItems,bases,whiteName:names.white,cutName:names.cut,whiteTint:tintDefault});
+        saved.push(`${stem}-nesting-${sz.w}x${sz.h}-s${si+1}.pdf`);
         download(saved[saved.length-1],blob);
         // Browsers throttle back-to-back programmatic downloads.
         if(si<packed.sheets.length-1)await sleep(500);
@@ -938,7 +1064,16 @@
   let nestDrag = null;
   const NEST_PAD_MM = 0.6;
 
-  function nestingSheetRect() {
+  // The editor measures against the sheet it draws, never against the size
+  // inputs: a turned job is packed in the swapped frame, so the typed numbers
+  // stop describing what is on screen. The packer's own result.sheetWidthMm is
+  // the authority; the inputs are the fallback before the first pack.
+  function nestingSheetRect(sheet) {
+    const s = sheet || selectionSheet() || activeSheet();
+    const r = s && s.result;
+    if (r && Number.isFinite(r.sheetWidthMm) && Number.isFinite(r.sheetHeightMm)) {
+      return { w: r.sheetWidthMm, h: r.sheetHeightMm };
+    }
     const opt = nestingOptions();
     return { w: opt.sheetWidthMm, h: opt.sheetHeightMm };
   }
@@ -1002,7 +1137,7 @@
   }
   function svgPointToMm(svg, evt) {
     const r = svg.getBoundingClientRect();
-    const w = nestingSheetRect().w;
+    const w = nestingSheetRect(sheetAt(Number(svg.dataset.sheet))).w;
     if (!r.width) return { x: 0, y: 0 };
     return { x: (evt.clientX - r.left) * (w / r.width), y: (evt.clientY - r.top) * (w / r.width) };
   }
@@ -1043,11 +1178,11 @@
     if (!nestDrag) return;
     evt.preventDefault();
     const svg = evt.currentTarget;
-    const mm = svgPointToMm(svg, evt);
-    const { w, h } = nestingSheetRect();
-    const dx = mm.x - nestDrag.start.x, dy = mm.y - nestDrag.start.y;
     const sheet = sheetAt(nestDrag.sheet);
     if (!sheet) return;
+    const mm = svgPointToMm(svg, evt);
+    const { w, h } = nestingSheetRect(sheet);
+    const dx = mm.x - nestDrag.start.x, dy = mm.y - nestDrag.start.y;
     const target = nestDrag.hit.kind === 'item'
       ? sheet.result.placements[nestDrag.hit.index]
       : sheet.result.bases[nestDrag.hit.index];
@@ -1091,7 +1226,7 @@
     lastNesting = null; nestSelection = null;
     previewNesting();
   }
-  async function loadFile(file,slot=-1){if(!file)return;if(state.busy){toast('처리가 끝난 뒤 새 이미지를 선택하세요.');return;}$('workflowStep3').disabled=true;$('workflowStep4').disabled=true;if(!/image\/(png|webp)/.test(file.type)){toast('투명 알파가 있는 PNG 또는 WEBP 이미지를 선택하세요.');return;}const loadVersion=++state.loadVersion;if(slot>=0)batchStore.setActive(slot);state.mask=null;state.autoMask=null;state.whitePaths=[];state.whiteAreaMm2=0;state.history=[];state.metrics=null;state.cutLoops=null;state.cutVectorInfo=null;state.dirty=false;state.artCanvas=null;state.overlayCanvas=null;setEnabled(false);updateWhiteInfo();resetKeyringInfo();els.processBtn.disabled=true;state.file=file;state.sourceName=file.name;if(!state.customFileName)els.outputName.value=filenameStem(file.name.replace(/\.(?:png|webp)$/i,''));
+  async function loadFile(file,slot=-1){if(!file)return;if(state.busy){toast('처리가 끝난 뒤 새 이미지를 선택하세요.');return;}$('workflowStep3').disabled=true;$('workflowStep4').disabled=true;if(!/image\/(png|webp)/.test(file.type)){toast('투명 알파가 있는 PNG 또는 WEBP 이미지를 선택하세요.');return;}const loadVersion=++state.loadVersion;if(slot>=0)batchStore.setActive(slot);state.mask=null;state.autoMask=null;state.whitePaths=[];state.whiteAreaMm2=0;state.history=[];state.metrics=null;state.cutLoops=null;state.cutVectorInfo=null;state.dirty=false;state.artCanvas=null;state.overlayCanvas=null;state.maskSlot=slot;setEnabled(false);updateWhiteInfo();resetKeyringInfo();els.processBtn.disabled=true;state.file=file;state.sourceName=file.name;if(!state.customFileName)els.outputName.value=filenameStem(file.name.replace(/\.(?:png|webp)$/i,''));
     try{const bitmap=await createImageBitmap(file);if(loadVersion!==state.loadVersion){bitmap.close();return;}if(state.sourceBitmap)state.sourceBitmap.close();state.sourceBitmap=bitmap;const tmp=document.createElement('canvas');tmp.width=bitmap.width;tmp.height=bitmap.height;tmp.getContext('2d').drawImage(bitmap,0,0);const data=tmp.getContext('2d').getImageData(0,0,tmp.width,tmp.height).data;let minX=tmp.width,minY=tmp.height,maxX=-1,maxY=-1,hasTransparency=false;for(let y=0;y<tmp.height;y++)for(let x=0;x<tmp.width;x++){const a=data[(y*tmp.width+x)*4+3];if(a<250)hasTransparency=true;if(a>1){if(x<minX)minX=x;if(x>maxX)maxX=x;if(y<minY)minY=y;if(y>maxY)maxY=y;}}
       if(maxX<minX)throw new Error('alpha 채널에서 전경을 찾을 수 없습니다.');if(!hasTransparency){state.file=null;els.processBtn.disabled=true;setStatus('투명 알파가 없습니다. 배경이 제거된 PNG/WEBP를 선택하세요.','error');toast('투명 알파가 있는 입력이 필요합니다.');return;}const cw=maxX-minX+1,ch=maxY-minY+1;const crop=document.createElement('canvas');crop.width=cw;crop.height=ch;
       // Mirror happens here, on the cropped pixels, so every downstream stage
@@ -1131,7 +1266,7 @@
       const bmp=await createImageBitmap(r.artBlob);
       const artCanvas=document.createElement('canvas');artCanvas.width=r.w;artCanvas.height=r.h;artCanvas.getContext('2d').drawImage(bmp,0,0);bmp.close();
       const overlayCanvas=document.createElement('canvas');overlayCanvas.width=r.w;overlayCanvas.height=r.h;
-      return {sourceName:r.sourceName,file:r.file,w:r.w,h:r.h,ppm:r.ppm,mask:unpackMask(r.maskRle,r.pixels),autoMask:unpackMask(r.autoRle||r.maskRle,r.pixels),artCanvas,overlayCanvas,whitePaths:JSON.parse(JSON.stringify(r.whitePaths)),whiteAreaMm2:r.whiteAreaMm2,metrics:JSON.parse(JSON.stringify(r.metrics)),dirty:r.dirty,history:r.history.map(x=>unpackMask(x,r.pixels)),cutLoops:r.cutLoops?JSON.parse(JSON.stringify(r.cutLoops)):null,customFileName:r.customFileName};
+      return {sourceName:r.sourceName,file:r.file,w:r.w,h:r.h,ppm:r.ppm,mask:unpackMask(r.maskRle,r.pixels),autoMask:unpackMask(r.autoRle||r.maskRle,r.pixels),artCanvas,overlayCanvas,whitePaths:JSON.parse(JSON.stringify(r.whitePaths)),whiteAreaMm2:r.whiteAreaMm2,metrics:JSON.parse(JSON.stringify(r.metrics)),dirty:r.dirty,history:r.history.map(x=>unpackMask(x,r.pixels)),cutLoops:r.cutLoops?JSON.parse(JSON.stringify(r.cutLoops)):null,customFileName:r.customFileName,maskSlot:index};
     });
     if(batchStore.active!==index)return;
     syncTintSlider();
@@ -1151,9 +1286,17 @@
       b.addEventListener('click',()=>withEditor(()=>selectBatchItem(Number(b.dataset.batchIndex))));
     });
   }
+  // The canvas state belongs to one slot: the one its mask was produced for.
+  // processBatch ends by restoring the first result, and the restore flips
+  // batchStore.active before its async decode commits, so during that window
+  // "active" names a slot the state does not belong to yet. Saving then stamped
+  // the last processed design into the slot being restored - on the standi site
+  // about a third of batch runs came back with slot 0 holding design 06, and the
+  // nesting silently packed two copies of one item. Agreement is required.
+  function stateBelongsToActive(){const {mask,maskSlot}=state;return !!mask&&batchStore.active>=0&&maskSlot===batchStore.active;}
   async function selectBatchItem(i){
     if(i===batchStore.active)return;
-    if(state.mask&&batchStore.active>=0)await saveBatchInto(batchStore.active);
+    if(stateBelongsToActive())await saveBatchInto(batchStore.active);
     if(batchStore.has(i)){await restoreBatchItem(i);return;}
     batchStore.setActive(i);state.customFileName=false;
     await loadFile(batchFiles[i],i);syncTintSlider();
@@ -1163,7 +1306,7 @@
   async function processBatch(){if(batchBusy||batchFiles.length<2)return;batchBusy=true;$('batchProcessBtn').disabled=true;renderBatchQueue();
     const gen=batchGeneration;const files=batchFiles.slice();
     try{
-    if(state.mask&&batchStore.active>=0)await saveBatchInto(batchStore.active);
+    if(stateBelongsToActive())await saveBatchInto(batchStore.active);
     for(let i=0;i<files.length;i++){
       if(gen!==batchGeneration){setStatus('새 이미지 목록으로 교체되어 배치를 중단했습니다.');break;}
       const cached=batchStore.get(i);
@@ -1177,6 +1320,7 @@
         if(!state.file||!state.croppedCanvas)throw new Error('이미지 알파 또는 디코딩 오류');
         await processPipeline();
         if(!state.mask)throw new Error(els.status.textContent||'결과를 만들지 못했습니다.');
+        state.maskSlot=i;
         if(gen===batchGeneration)await saveBatchInto(i);
       }catch(err){
         if(gen===batchGeneration)batchStore.put(i,{name:files[i].name,error:err&&err.message?err.message:String(err),file:files[i]});
@@ -1205,7 +1349,7 @@
   document.querySelectorAll('.layer-toggle').forEach(btn=>btn.addEventListener('click',()=>{const layer=btn.dataset.layer,key=layer==='art'?'showArt':layer==='white'?'showWhite':'showCut';state[key]=!state[key];if(layer==='white')els.whitePreview.checked=state.showWhite;btn.classList.toggle('active',state[key]);btn.setAttribute('aria-pressed',String(state[key]));btn.querySelector('.eye').textContent=state[key]?'◉':'○';render();}));
   els.fileInput.addEventListener('change',async e=>{const files=Array.from(e.target.files||[]);e.target.value='';if(!files.length)return;batchGeneration++;   // stop any running batch immediately
    withEditor(async()=>{batchFiles=files;batchStore.reset(files.length);batchStore.setActive(0);state.customFileName=false;renderBatchQueue();await loadFile(files[0],0);});});
-  els.processBtn.addEventListener('click',()=>withEditor(async()=>{await processPipeline();if(batchStore.active>=0&&batchFiles.length>1&&state.mask)await saveBatchInto(batchStore.active);}));
+  els.processBtn.addEventListener('click',()=>withEditor(async()=>{await processPipeline();state.maskSlot=batchFiles.length>1?batchStore.active:-1;if(batchStore.active>=0&&batchFiles.length>1&&state.mask)await saveBatchInto(batchStore.active);}));
   $('batchProcessBtn').addEventListener('click',()=>withEditor(processBatch));
   els.brushTool.addEventListener('click',()=>setTool('brush'));els.eraserTool.addEventListener('click',()=>setTool('eraser'));
   els.brushSize.addEventListener('input',()=>{els.brushSizeText.value=Number(els.brushSize.value).toFixed(1).replace(/\.0$/,'')+' mm';render();});
@@ -1255,13 +1399,15 @@
 
   $('nestDeleteBtn')?.addEventListener('click',deleteSelectedPlacement);
   $('nestResetBtn')?.addEventListener('click',resetNestingEdits);
-  const resetNestingPreview=()=>{if(lastNesting){lastNesting=null;nestSelection=null;updateNestButtons();$('nestingPreview')?.classList.add('hidden');$('nestEditStep')?.setAttribute('hidden','');}};
+  const resetNestingPreview=()=>{if(lastNesting){lastNesting=null;nestSelection=null;updateNestButtons();$('nestingPreview')?.classList.add('hidden');$('nestEditStep')?.setAttribute('hidden','');}if(lastCompare){lastCompare=null;const cb=$('nestCompareBox');if(cb){cb.setAttribute('hidden','');cb.innerHTML='';}}};
   ['sheetW','sheetH','sheetGap'].forEach((id)=>$(id)?.addEventListener('input',resetNestingPreview));
   ['packOrder','packPrecision','rotPolicy'].forEach((id)=>$(id)?.addEventListener('change',resetNestingPreview));
   $('packAbsorb')?.addEventListener('change',resetNestingPreview);
+  $('sheetAutoTurn')?.addEventListener('change',resetNestingPreview);
+  $('nestCompareBtn')?.addEventListener('click',()=>withEditor(compareSheetSizes));
 
   // Test/bench hook: lets a harness pack the very items the UI would pack.
-  window.OutlineApp={collectNestingItems,nestingOptions};
+  window.OutlineApp={collectNestingItems,nestingOptions,compareSheetSizes,compareRank,packJobForSize,nestingSheetRect};
 
   window.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='z'){e.preventDefault();undo();}});
   for(const ev of ['dragenter','dragover'])els.dropZone.addEventListener(ev,e=>{e.preventDefault();els.dropZone.classList.add('dragover');});
