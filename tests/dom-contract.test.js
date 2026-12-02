@@ -19,15 +19,46 @@ const path = require('node:path');
 const SRC = path.join(__dirname, '..');
 const html = fs.readFileSync(path.join(SRC, 'index.html'), 'utf8');
 const css = fs.readFileSync(path.join(SRC, 'styles.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
-const scripts = ['app.js', 'pdf.js', 'pdf-import.js', 'nesting.js', 'nesting-geometry.js', 'render-state.js', 'batch-store.js', 'rle.js', 'cut-vector.js', 'keyring.js']
+// The scripts to scan are the ones the page actually loads. This list used to
+// be written out by hand, in three copies, so a module was invisible to the
+// contract until somebody remembered to add it to all three - shared/imaging.js
+// was missing from every one of them.
+const SCRIPT_TAG = /<script[^>]*\ssrc="([^"]+)"[^>]*><\/script>/g;
+const scripts = [...html.matchAll(SCRIPT_TAG)]
+  .map((m) => m[1])
+  .filter((f) => f !== 'vendor/clipper.js')   // vendored third-party, not ours to lint
   .map((f) => fs.readFileSync(path.join(SRC, f), 'utf8'));
 const js = scripts.join('\n');
 
-// Classes the scripts put on elements at runtime (classList or innerHTML).
-const RUNTIME_CLASSES = new Set(['active', 'done', 'hidden', 'show', 'dragover', 'has-image', 'dragging', 'nest-svg', 'err',
-  'busy', 'error', 'batch-head', 'batch-items', 'batch-item', 'nest-sheet',
-  // sheet-size comparison table (paintCompareTable builds it from a template)
-  'cmp-table', 'cmp-row', 'cmp-row-best', 'cmp-tag', 'cmp-best', 'cmp-apply', 'cmp-applied', 'cmp-note']);
+// Classes the scripts wear at runtime. Everything the sources spell out is
+// extracted just below: classList calls, className assignments, and class
+// attributes inside template strings - including the literal parts of a
+// `${cond ? 'x' : ''}` expression, which is how the batch rows build `done` and
+// the comparison table builds `cmp-row-best`.
+//
+// This used to be a hand-written list of 35 names, in three copies, and the
+// copies had already drifted: mix-nest was never given the nest job list or the
+// comparison table names even though that page builds both. Adding a class to a
+// template meant editing a test first - the same trap the script list fell into.
+//
+// What a scan still cannot see is a name that reaches className as a variable:
+// setStatus() does els.status.className = 'status-line ' + kind, so 'busy' and
+// 'error' only ever appear as call arguments. Those two stay listed, and each
+// one has to still appear in the code - an entry that stops matching is the
+// remains of a rename, and the last test here says so rather than letting the
+// exception quietly widen.
+const CONCATENATED_CLASSES = ['busy', 'error'];
+
+const runtimeClasses = new Set(CONCATENATED_CLASSES);
+const addClassValue = (value) => {
+  if (!value) return;
+  const flat = value.replace(/\$\{([^}]*)\}/g,
+    (_, expr) => [...expr.matchAll(/['"]([^'"]*)['"]/g)].map((q) => ' ' + q[1] + ' ').join(' '));
+  flat.split(/\s+/).filter(Boolean).forEach((c) => runtimeClasses.add(c));
+};
+for (const m of js.matchAll(/classList\.(?:add|remove|toggle|replace)\(\s*['"]([\w-]+)['"]/g)) runtimeClasses.add(m[1]);
+for (const m of js.matchAll(/className\s*=\s*['"`]([^'"`]*)['"`]/g)) addClassValue(m[1]);
+for (const m of js.matchAll(/class\s*=\s*(?:\\?"([^"\\]*)\\?"|'([^']*)')/g)) addClassValue(m[1] !== undefined ? m[1] : m[2]);
 
 const htmlIds = [...html.matchAll(/\sid="([^"]+)"/g)].map((m) => m[1]);
 const htmlClasses = new Set([...html.matchAll(/\sclass="([^"]+)"/g)].flatMap((m) => m[1].split(/\s+/).filter(Boolean)));
@@ -61,7 +92,7 @@ test('the stylesheet selects no class the app never wears', () => {
     for (const chunk of m[1].split(',')) {
       const classes = [...chunk.matchAll(/\.(-?[a-zA-Z][\w-]*)/g)].map((c) => c[1]);
       for (const c of classes) {
-        if (!htmlClasses.has(c) && !RUNTIME_CLASSES.has(c)) dead.push(c + '  ←  ' + chunk.trim());
+        if (!htmlClasses.has(c) && !runtimeClasses.has(c)) dead.push(c + '  ←  ' + chunk.trim());
       }
       for (const a of chunk.matchAll(/\[(data-[a-z-]+)/g)) {
         if (!htmlAttrs.has(a[1])) dead.push(a[1] + '  ←  ' + chunk.trim());
@@ -69,4 +100,12 @@ test('the stylesheet selects no class the app never wears', () => {
     }
   }
   assert.deepEqual(dead, [], `dead stylesheet selectors:\n${dead.join('\n')}`);
+});
+
+test('the runtime classes a scan cannot see are still spelled in the code', () => {
+  assert.ok(runtimeClasses.size >= 10,
+    `the scan extracts what the scripts wear at runtime; it found ${runtimeClasses.size}`);
+  const stale = CONCATENATED_CLASSES.filter((c) => !new RegExp(`['"\`]${c}['"\`]`).test(js));
+  assert.deepEqual(stale, [],
+    `listed as worn at runtime, but no script the page loads mentions them: ${stale.join(', ')}`);
 });

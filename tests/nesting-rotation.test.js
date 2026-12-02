@@ -48,8 +48,11 @@ test('rotationRots: hole-up offers one orientation, the others offer more', () =
   assert.deepEqual(rotationRots(40, 65, 'long-side', true), orientationRots(40, 65).concat([90, 270]));
   assert.deepEqual(rotationRots(65, 40, 'long-side', true), [90, 270, 180, 0], 'wide sources normalise to portrait first');
   assert.deepEqual(rotationRots(40, 65, 'long-side', false), orientationRots(40, 65), 'allowLandscape still applies');
-  // A missing or misspelled policy falls back to hole-up rather than to free
-  // rotation: forgetting the option must never turn a keyring upside down.
+  // A missing or misspelled policy falls back to the engine default rather than
+  // to free rotation: forgetting the option must never turn a keyring upside
+  // down. The engine is shared with the standi and mixed sites, so it carries
+  // the safe default ('hole-up') and each site declares its own product rule at
+  // load; this site declares the same one, so the fallback is unchanged here.
   assert.deepEqual(rotationRots(40, 65, undefined, true), [0]);
   assert.deepEqual(rotationRots(40, 65, 'typo', true), [0]);
 });

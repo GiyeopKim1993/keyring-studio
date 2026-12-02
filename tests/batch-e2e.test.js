@@ -157,7 +157,7 @@ test('batch results keep one name per slot after a mid-run tab click', async () 
 });
 
 test('rapid tab clicks cannot save one item\'s white onto another', async () => {
-  // The original bug: restoreBatchItem() assigned state.mask and then awaited
+  // The original bug: restoreBatchItem() assigned state.geometry.mask and then awaited
   // createImageBitmap(). A click landing inside that await called
   // saveBatchCurrent(), which read the NEW mask but the OLD whitePaths and
   // wrote both into the new slot. White visibly hopped to another item.

@@ -96,7 +96,7 @@ async function processShape({ name, w, h, inset, targetHeight }) {
 
   const status = window.document.getElementById('pipelineStatus').textContent;
   assert.ok(!/실패|오류/.test(status), `${name}: pipeline finished cleanly (status: ${status})`);
-  const kr = window.__outline.state.keyringInfo;
+  const kr = window.__outline.state.geometry.keyringInfo;
   assert.ok(kr, `${name}: keyring geometry exists (status: ${status})`);
   return { kr, status };
 }

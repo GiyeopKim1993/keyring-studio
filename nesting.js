@@ -397,17 +397,49 @@ function orientationRots(sourceWidthMm, sourceHeightMm) {
 //    would ship a product whose hole points sideways or down. Everything the
 //    packer could win by rotating is worth less than a keyring that cannot
 //    hang; 'hole-up-flip' (0/180) exists only so the cost can be measured.
+// The policies one engine serves. 'long-side' is the standi/mixed behaviour (a
+// symmetric part may be turned to fit); 'hole-up' is the keyring rule (a part
+// that hangs from a hole must not be turned); 'hole-up-flip' exists so the cost
+// of a 180 can be measured; 'fixed' is for squares that never need turning.
+// An unknown policy falls back to DEFAULT_ROT_POLICY, which each site sets to
+// the safe one for its product - so a typo in a select can never widen the
+// rotation set, only narrow it to the site default.
+const ROT_POLICIES = ['long-side', 'hole-up', 'hole-up-flip', 'fixed'];
+let DEFAULT_ROT_POLICY = 'hole-up';
+
+/** Sites call this once at load; the engine default stays the safe one. */
+function setDefaultRotPolicy(policy) {
+  if (ROT_POLICIES.includes(policy)) DEFAULT_ROT_POLICY = policy;
+  return DEFAULT_ROT_POLICY;
+}
+
+function rotPolicyOf(item, opts) {
+  const p = item && item.rotPolicy;
+  if (p) return ROT_POLICIES.includes(p) ? p : DEFAULT_ROT_POLICY;
+  const g = opts && opts.rotPolicy;
+  return g && ROT_POLICIES.includes(g) ? g : DEFAULT_ROT_POLICY;
+}
+
 function rotationRots(sourceWidthMm, sourceHeightMm, policy, allowLandscape) {
-  if (policy === 'hole-up-flip') return [0, 180];
-  if (policy === 'long-side') {
-    const rots = orientationRots(sourceWidthMm, sourceHeightMm).slice();
-    if (allowLandscape !== false) rots.push((rots[0] + 90) % 360, (rots[1] + 90) % 360);
-    return rots;
-  }
-  // Anything else — including a missing or misspelled policy — is the safe
-  // one. Rotating a keyring is the irreversible mistake here, so no caller can
-  // fall into it by forgetting the option.
-  return [0];
+  // A missing or misspelled policy takes the engine default rather than falling
+  // through to free rotation. Rotation freedom is something a site declares on
+  // purpose (setDefaultRotPolicy); it must never be the accident a typo lands
+  // on, because turning a part that hangs from a hole cannot be undone.
+  const resolved = ROT_POLICIES.includes(policy) ? policy : DEFAULT_ROT_POLICY;
+  if (resolved === 'hole-up' || resolved === 'fixed') return [0];
+  if (resolved === 'hole-up-flip') return [0, 180];
+  const rots = orientationRots(sourceWidthMm, sourceHeightMm).slice();
+  if (allowLandscape !== false) rots.push((rots[0] + 90) % 360, (rots[1] + 90) % 360);
+  return rots;
+}
+
+// A base is a 35 mm slit square that carries a standi; it has no artwork of its
+// own. Callers mark it (item.isBase or item.type === 'base') and the mixed site
+// packs it as a first-class unit - a demand, not leftover fill. Sites that never
+// mark one are unaffected: every branch below degrades to the artwork-only path.
+function isBaseEntry(built) {
+  const it = built && built.item;
+  return !!it && (it.isBase === true || it.type === 'base');
 }
 
 function buildVariants(item, index, opts) {
@@ -424,7 +456,7 @@ function buildVariants(item, index, opts) {
         .map((loop) => loop.map(([x, y]) => [x / ppm, y / ppm]))
     : [[[0, 0], [srcW, 0], [srcW, srcH], [0, srcH]]];
 
-  const rots = rotationRots(srcW, srcH, opts.rotPolicy, opts.allowLandscape);
+  const rots = rotationRots(srcW, srcH, rotPolicyOf(item, opts), opts.allowLandscape);
 
   const simplifiedResults = pieces.map((loop) => simplifyPolygon(loop));
   const simplified = simplifiedResults.map((r) => r.points);
@@ -915,9 +947,9 @@ function packNesting(items, options = {}) {
     candidateLimit: Number(options.candidateLimit ?? DEFAULT_CANDIDATE_LIMIT),
     order: options.order === 'size-desc' || options.order === 'size-asc' ? options.order : 'input',
     allowLandscape: options.allowLandscape !== false,
-    // 'hole-up' is the keyring default: the hole stays at the top.
-    rotPolicy: options.rotPolicy === 'long-side' || options.rotPolicy === 'hole-up-flip'
-      ? options.rotPolicy : 'hole-up',
+    // Sheet-wide policy; item.rotPolicy overrides it per piece. An unknown value
+    // takes the site default rather than silently widening the rotation set.
+    rotPolicy: ROT_POLICIES.includes(options.rotPolicy) ? options.rotPolicy : DEFAULT_ROT_POLICY,
   };
   if (!(opts.sheetWidthMm > 0) || !(opts.sheetHeightMm > 0)) throw new Error('시트 크기가 올바르지 않습니다.');
   if (!(opts.clearanceMm >= 0)) throw new Error('간격(clearance)이 올바르지 않습니다.');
@@ -945,7 +977,14 @@ function packNesting(items, options = {}) {
   const usableBottom = opts.sheetHeightMm - opts.marginMm;
   const usableHeight = usableBottom - opts.marginMm;
   const cache = new Map();
-  const pool = built.slice();
+  // Demand bases go into the pool AHEAD of the artwork, so a standi's base is
+  // never squeezed out by the artwork it belongs to. Both partitions keep the
+  // same global order rule among themselves, and one row may still mix the tail
+  // of the bases with artwork (no space is reserved and left empty). With no
+  // demand bases this is exactly `built.slice()`.
+  const pool = built.some(isBaseEntry)
+    ? built.filter(isBaseEntry).concat(built.filter((b) => !isBaseEntry(b)))
+    : built.slice();
   const unplaced = [];
   const placements = [];
   const rows = [];
@@ -968,6 +1007,7 @@ function packNesting(items, options = {}) {
 
     for (const p of row.placed) {
       const b = p.built;
+      const asBase = isBaseEntry(b);
       const xMm = opts.marginMm + p.xMm;
       // The packer normalises each outline to its own bounding box. The placement
       // hands raw pixel loops to the preview and the PDF, so shift them by the
@@ -991,6 +1031,10 @@ function packNesting(items, options = {}) {
         whitePaths: b.item.whitePaths,
         cutPaths: b.item.cutPaths,
         outlineShift,
+        // Bases stay out of result.placements (they are drawn as base geometry,
+        // not as artwork) but keep their _idx, so packSheets can tell a placed
+        // base from one that has to roll over to the next sheet.
+        _isBase: asBase,
       });
       const at = pool.indexOf(b);
       if (at >= 0) pool.splice(at, 1);
@@ -1008,12 +1052,26 @@ function packNesting(items, options = {}) {
     // piece has one variant, so this also catches the too-tall case the old
     // width-only test reported as 'sheet-full'.
     const fits = b.variants.some((v) => v.widthMm <= usableWidth + EPS && v.heightMm <= usableHeight + EPS);
-    unplaced.push({ name: b.item.name, _idx: b.index, widthMm: b.srcW, heightMm: b.srcH, reason: fits ? 'sheet-full' : 'sheet-size' });
+    unplaced.push({ name: b.item.name, _idx: b.index, widthMm: b.srcW, heightMm: b.srcH,
+      reason: fits ? 'sheet-full' : 'sheet-size', _isBase: isBaseEntry(b) });
   }
 
   for (const p of placements) p.matrix = placementMatrix(p);
 
-  let bases = opts.fillBases ? fillBases(placements, opts) : [];
+  // Demand bases (packed as items) become base geometry; the artwork placements
+  // are what the preview, the editor and the PDF treat as items.
+  const basePlacements = placements.filter((p) => p._isBase);
+  const artPlacements = placements.filter((p) => !p._isBase);
+  const demandBases = basePlacements.map((p) => ({
+    xMm: p.xMm, yMm: p.yMm, widthMm: p.widthMm, heightMm: p.heightMm, demand: true, name: p.name,
+  }));
+  // The leftover fill must see the demand bases as obstacles. They carry no cut
+  // paths here, so the obstacle grid falls back to their declared box, which is
+  // exactly the 35 mm square, grown by the clearance like every other obstacle.
+  const fillObstacles = artPlacements.concat(basePlacements.map((p) => ({
+    xMm: p.xMm, yMm: p.yMm, widthMm: p.widthMm, heightMm: p.heightMm,
+  })));
+  let bases = demandBases.concat(opts.fillBases ? fillBases(fillObstacles, opts) : []);
   // Operators sometimes need bases they cannot get from the automatic fill
   // (a top-up run). `extraBases` asks for that many more; they go into pockets
   // the first pass left empty so nothing overlaps.
@@ -1036,7 +1094,7 @@ function packNesting(items, options = {}) {
     }
   }
   const basisAvailable = opts.sheetWidthMm * opts.sheetHeightMm;
-  const itemArea = placements.reduce((s, p) => s + p.widthMm * p.heightMm, 0);
+  const itemArea = artPlacements.reduce((s, p) => s + p.widthMm * p.heightMm, 0);
   const baseArea = bases.length * opts.baseSizeMm * opts.baseSizeMm;
   const usedHeightMm = rows.length ? rows[rows.length - 1].yMm + rows[rows.length - 1].heightMm - opts.marginMm : 0;
 
@@ -1048,7 +1106,13 @@ function packNesting(items, options = {}) {
     baseSizeMm: opts.baseSizeMm,
     rows,
     rowCount: rows.length,
-    placements,
+    placements: artPlacements,
+    // The demand bases as placements (with _idx) so packSheets can account for
+    // them, and the requested/placed counts for the "베이스 미배치 n개" report.
+    basePlacements,
+    demandBasesRequested: built.filter(isBaseEntry).length,
+    demandBasesPlaced: basePlacements.length,
+    demandBasesUnplaced: unplaced.filter((u) => u._isBase).length,
     bases,
     unplaced,
     usedHeightMm,
@@ -1124,11 +1188,54 @@ function nestingPreviewSvg(result, opts = {}) {
   return parts.join('');
 }
 
+  // ---------------------------------------------------------------- quantities
+  // A job list repeats designs: "this standee x12" has to reach the packer as
+  // twelve items. The counts belong to the UI, so the engine only offers a pure
+  // expansion. Copies are shallow - the artwork plates stay shared references -
+  // but they are distinct objects, so the index bookkeeping the search relies on
+  // (`_idx`, `pool.splice(pool.indexOf(b), 1)`) stays honest per copy.
+  const MAX_COPIES = 999;
+
+  /** 0 drops the design from the job; anything else is clamped to MAX_COPIES. */
+  function copiesOf(value) {
+    const n = Math.floor(Number(value));
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    return Math.min(MAX_COPIES, n);
+  }
+
+  function quantityFor(counts, key, item, index) {
+    if (typeof counts === 'function') return counts(key, item, index);
+    if (counts instanceof Map) return counts.has(key) ? counts.get(key) : 1;
+    if (counts && typeof counts === 'object') {
+      return Object.prototype.hasOwnProperty.call(counts, key) ? counts[key] : 1;
+    }
+    return 1;
+  }
+
+  /**
+   * Expand one entry per design into one entry per piece.
+   * @param {object[]} items designs, each optionally carrying a stable `qtyKey`
+   * @param {Map|object|function} counts count per key; a missing key means 1
+   */
+  function expandByQuantity(items, counts) {
+    if (!Array.isArray(items)) return [];
+    const out = [];
+    items.forEach((item, index) => {
+      if (!item) return;
+      const key = item.qtyKey != null ? item.qtyKey : index;
+      const n = copiesOf(quantityFor(counts, key, item, index));
+      for (let c = 0; c < n; c++) out.push({ ...item });
+    });
+    return out;
+  }
+
 if (typeof module !== 'undefined') {
   module.exports = {
     SHEET, MARGIN_MM, CLEARANCE_MM, BASE_SIZE_MM, STEP_MM,
     packNesting, nestingPreviewSvg, placementMatrix, polygonsOverlap, minOffset, rotatePolygon,
     rotationRots, orientationRots, buildVariants,
+    rotPolicyOf, ROT_POLICIES, setDefaultRotPolicy, isBaseEntry,
+    expandByQuantity, copiesOf, quantityFor, MAX_COPIES,
     exposeClipper, getClipper,
   };
 }
@@ -1147,7 +1254,10 @@ if (typeof window !== 'undefined') {
         for (const u of result.unplaced) unplaced.push(u);
         break;
       }
-      const placed = new Set(result.placements.map((p) => p._idx));
+      // Bases are packed as items too, so they count as placed - otherwise a
+      // base that landed would be re-queued forever.
+      const placed = new Set(result.placements.map((p) => p._idx)
+        .concat((result.basePlacements || []).map((p) => p._idx)));
       const tooBig = new Set(result.unplaced.filter((u) => u.reason === 'sheet-size').map((u) => u._idx));
       for (const u of result.unplaced) if (u.reason === 'sheet-size') unplaced.push(u);
       sheets.push({ result, subset: remaining.slice() });
@@ -1208,7 +1318,8 @@ if (typeof window !== 'undefined') {
       for (const order of ORDERS) {
         // Probe without bases (cheap); bases are refilled once a merge is taken.
         const probe = packNesting(subset, { ...opts, order, fillBases: false });
-        if (probe.placements.length === subset.length && !probe.unplaced.length) return order;
+        const landed = probe.placements.length + (probe.basePlacements || []).length;
+        if (landed === subset.length && !probe.unplaced.length) return order;
       }
       return null;
     };
@@ -1266,6 +1377,8 @@ if (typeof window !== 'undefined') {
     // Rotation policy is a product rule (a keyring hangs from its hole), so the
     // candidate list and the variant builder are exposed for direct tests.
     rotationRots, orientationRots, buildVariants,
+    rotPolicyOf, ROT_POLICIES, setDefaultRotPolicy, isBaseEntry,
+    expandByQuantity, copiesOf, quantityFor, MAX_COPIES,
     exposeClipper, getClipper,
   };
 }

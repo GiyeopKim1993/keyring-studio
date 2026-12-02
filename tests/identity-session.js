@@ -18,6 +18,20 @@ const settle = (window, ms) => new Promise((r) => window.setTimeout(r, ms));
 // corrected budget). Waits that mean "the batch/pipeline finished" therefore
 // poll the status line instead of guessing a duration; short races keep
 // sleeping so mid-run interleavings still happen where the test wants them.
+// The nesting preview has no busy flag of its own; its status line is the
+// signal, and it is written once the pack is drawn.
+async function settleNesting(w, cap) {
+  const t0 = Date.now();
+  const el = () => w.document.getElementById('nestingStatus');
+  if (el()) el().textContent = '';
+  for (;;) {
+    await new Promise((r) => w.setTimeout(r, 50));
+    const st = el() ? el().textContent || '' : '';
+    if (/행 \d+개|시트 \d+개|실패|없습니다/.test(st)) return;
+    if (Date.now() - t0 > cap) return;
+  }
+}
+
 async function settleDone(w, cap) {
   const t0 = Date.now();
   for (;;) {
@@ -112,13 +126,16 @@ async function runSession() {
   await settle(window, 60);
   fp.dirty = { status: text(window, 'pipelineStatus'), exports: ['pdfBtn', 'svgBtn', 'pngBtn', 'jsonBtn'].map((id) => disabled(window, id)), keyringInfo: text(window, 'keyringInfo') };
   click(window, 'processBtn');
-  await settle(window, 5500);
+  // Poll, do not guess a duration: the size-correction loop re-runs the
+  // pipeline and its budget changed since this fingerprint was captured, so a
+  // fixed sleep now lands mid-correction and the snapshot records a busy state.
+  await settleDone(window, 60000);
   fp.rerun = itemSnapshot(window);
   fp.rerun.status = text(window, 'pipelineStatus');
 
   // Nesting sheet over the two stored results.
   click(window, 'nestingPreviewBtn');
-  await settle(window, 3300);
+  await settleNesting(window, 120000);
   fp.nesting = {
     status: text(window, 'nestingStatus'),
     summary: text(window, 'nestSummaryText'),

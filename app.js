@@ -1,6 +1,9 @@
 (() => {
   'use strict';
   const $ = (id) => document.getElementById(id);
+  // Declared at the top, not where it was first needed: functions above this
+  // line use it.
+  const {packMask,unpackMask}=OutlineRle;
   const els = {
     fileInput:$('fileInput'),dropZone:$('dropZone'),fileMeta:$('fileMeta'),processBtn:$('processBtn'),status:$('pipelineStatus'),
     canvasWrap:$('canvasWrap'),canvas:$('editorCanvas'),emptyMessage:$('emptyMessage'),brushTool:$('brushTool'),eraserTool:$('eraserTool'),
@@ -13,7 +16,24 @@
     metricStatus:$('metricStatus'),metricSize:$('metricSize'),metricComponents:$('metricComponents'),metricHoles:$('metricHoles'),metricWebs:$('metricWebs'),
     modeSingle:$('modeSingle'),modeSheet:$('modeSheet'),singleExportBox:$('singleExportBox'),sheetExportBox:$('sheetExportBox'),expoSummary:$('expoSummary')
   };
-  const state={file:null,sourceBitmap:null,artCanvas:null,overlayCanvas:null,w:0,h:0,ppm:0,artMask:null,whitePaths:[],whiteAreaMm2:0,autoMask:null,mask:null,maskSlot:-1,tool:'brush',painting:false,lastPoint:null,history:[],metrics:null,cutLoops:null,cutVectorInfo:null,sourceName:'',cursor:null,dirty:false,customFileName:false,busy:false,loadVersion:0,showArt:true,showWhite:true,showCut:true,flipX:false};
+  // State used to be one object with 30 fields, and every function received all
+  // of them, so nothing showed which ones a function owned: a reader could not
+  // tell a job field from a view toggle, or a computed mask from a brush cursor.
+  // It is grouped by domain now - the same domains the modules split along.
+  // Fields the app adds later (croppedCanvas, cutCfg, prefitLoops, exportMode,
+  // keyringInfo on the keyring site) stay undeclared, exactly as they were.
+  const state={
+    // what is being worked on, and whether the result can still be trusted
+    job:{file:null,sourceBitmap:null,maskSlot:-1,sourceName:'',dirty:false,customFileName:false,busy:false,loadVersion:0,flipX:false},
+    // pixels, and the scale they are measured in
+    art:{artCanvas:null,overlayCanvas:null,w:0,h:0,ppm:0},
+    // everything computed from those pixels
+    geometry:{artMask:null,whitePaths:[],whiteAreaMm2:0,autoMask:null,mask:null,metrics:null,cutLoops:null,cutVectorInfo:null},
+    // the brush editor's own bookkeeping
+    editor:{tool:'brush',painting:false,lastPoint:null,history:[],cursor:null},
+    // what the operator has chosen to see
+    view:{showArt:true,showWhite:true,showCut:true},
+  };
   let batchFiles=[],batchBusy=false;
   // Default white density for single mode and for batch items not yet given
   // their own; once processed, each work-list object carries its whiteTint.
@@ -24,18 +44,51 @@
   // Bumped whenever the file list is replaced. An in-flight run that sees a
   // newer generation stops writing instead of filling the new batch.
   let batchGeneration=0;
-  function withEditor(fn){
-    const run=editorQueue.then(fn,fn);
-    // Keep the queue alive, but never let a failure vanish silently.
-    editorQueue=run.catch(()=>{});
-    // Reported, not rethrown: these run from event listeners, so throwing would
-    // only produce an unhandled rejection nobody can act on.
-    return run.catch(err=>{console.error(err);toast('작업 실패: '+(err&&err.message?err.message:err));});
-  }
+  // Pure helpers live in shared/imaging.js (one source for all three sites).
+  // Destructured once here so the call sites below read exactly as before.
+  const {
+    appendCanvasPaths,
+    baseSpotFree,
+    blobFromCanvas,
+    boundaryLoops,
+    canvasFromBlob,
+    clamp,
+    closing,
+    components,
+    cropBoxFor,
+    cropCanvas,
+    detectNecks,
+    dilate,
+    distanceField,
+    download,
+    drawCapsule,
+    edt1d,
+    erode,
+    filenameStem,
+    fillHoles,
+    makeWhitePaths,
+    pathsArea,
+    pathsToSvg,
+    rasterPatchLoopsMm,
+    refineWhiteToAlpha,
+    refreshPlacementMatrix,
+    removeSmall,
+    segmentInside,
+    sleep,
+    stats,
+    thumbnailDataUrl,
+    // The limits the helpers measure against, published next to them.
+    MAX_DPI, MAX_AREA_PX, PAD_MM, MIN_CORE_MM2, WHITE_CHOKE_MM, WHITE_OPEN_MM
+  } = window.OutlineImaging;
+  
   // Results live in a store that requires an explicit slot on every write,
   // so a tab switch mid-batch can no longer redirect a result.
   const batchStore=new OutlineBatchStore.BatchStore(0);
-  const renderState=new OutlineRenderState.RenderState(snapshot=>{if(snapshot)Object.assign(state,snapshot);});
+  // The snapshot arrives grouped the way state is, and each group is published
+  // into its own object in the same tick. That is still one atomic publish:
+  // RenderState only calls this once the whole snapshot is built and no newer
+  // commit superseded it, which is the guarantee the restore race rests on.
+  const renderState=new OutlineRenderState.RenderState(snapshot=>{if(!snapshot)return;for(const g in snapshot)Object.assign(state[g],snapshot[g]);});
   // Debug handle: lets the test suite observe internal work without scraping the UI.
   window.__outline={state,batchStore,renderState};
   const pdfNestingItems=[];
@@ -45,12 +98,19 @@
   (function injectClipper(){
     const lib=window.ClipperLib||window.__clipperModule;
     if(lib&&window.OutlineNesting&&window.OutlineNesting.exposeClipper)window.OutlineNesting.exposeClipper(lib);
+    // The engine is shared; the product rule is not. Rotation freedom is a site
+    // decision, declared once here so no call site has to remember it and an
+    // unknown policy can only narrow to this default, never widen.
+    if(window.OutlineNesting&&window.OutlineNesting.setDefaultRotPolicy)window.OutlineNesting.setDefaultRotPolicy('hole-up');
   })();
   // Source pixels are the budget: never upscale, never downscale below what the
   // file carries at the requested physical size. The cap is the press
   // addressability; the area cap keeps one canvas inside browser memory.
   // KEYRING_HEAD_ROOM_MM: boss(5mm)+slide margin above the silhouette top.
-  const MAX_DPI=1440, MAX_AREA_PX=160e6, PAD_MM=10, MIN_CORE_MM2=25, WHITE_CHOKE_MM=0.3, WHITE_OPEN_MM=0.15, KEYRING_HEAD_ROOM_MM=6,
+  // MAX_DPI, MAX_AREA_PX, PAD_MM, MIN_CORE_MM2 and the WHITE_* pair come from
+  // shared/imaging.js with the helpers that use them; what is left here is
+  // keyring product geometry.
+  const KEYRING_HEAD_ROOM_MM=6,
     // 35 mm slit base geometry is only ever drawn from a packing result now
     // (this site never fills bases), so the tolerance is a constant instead of
     // a control; site B keeps the input.
@@ -61,108 +121,26 @@
   // reusable while this string is unchanged, so ANY setting change (mirror,
   // offset, height, tab, gap-fill...) invalidates it automatically.
   const SETTING_IDS=['offsetInput','heightInput','webInput','gapInput','speckInput','alphaInput'];
-  function settingsKey(){return JSON.stringify(settings());}
-  try{window.__outlineDebug=Object.assign(window.__outlineDebug||{},{settingsKey:()=>settingsKey()});}catch(_){ }
+  
+  // The signature and the ids it is built from are both observable: a test can
+    // then walk every setting this site actually has instead of hardcoding a
+    // list that quietly stops matching the page.
+    try{window.__outlineDebug=Object.assign(window.__outlineDebug||{},{settingsKey:()=>settingsKey(),settingIds:()=>SETTING_IDS.slice(),settings:()=>settings(),saveBatchInto:(i)=>saveBatchInto(i),restoreBatchItem:(i)=>restoreBatchItem(i),selectBatchItem:(i)=>selectBatchItem(i),processBatch:()=>processBatch(),withEditor:(f)=>withEditor(f),loadFile:(f,slot)=>loadFile(f,slot)});}catch(_){ }
   function settings(){
     const number=(id,fallback)=>{const el=$(id),value=Number(el.value);return el.value!==''&&Number.isFinite(value)?value:fallback;};
     const height=number('heightInput',65),offset=number('offsetInput',2);
     // `targetHeight` is the long-side budget (name kept for settingsKey stability).
     return {targetHeight:height,offset,webWidth:number('webInput',10),gap:number('gapInput',4),
       speck:number('speckInput',1),alpha:number('alphaInput',8),
-      flipX:!!state.flipX};
+      flipX:!!state.job.flipX};
   }
-  function setStatus(text,kind=''){els.status.textContent=text;els.status.className='status-line '+kind;}
-  function toast(text){els.toast.textContent=text;els.toast.classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>els.toast.classList.remove('show'),2200);}
-  function setEnabled(on){[els.brushTool,els.eraserTool,els.brushSize,els.undoBtn,els.resetEditsBtn,els.fitBtn,els.pdfBtn,els.svgBtn,els.pngBtn,els.jsonBtn,els.editWhiteTint].forEach(x=>x.disabled=!on);}
-  function sleep(){return new Promise(r=>setTimeout(r,20));}
-  function clamp(v,a,b){return Math.max(a,Math.min(b,v));}
+  
+  
+  
 
-  // Exact Euclidean distance transform (Felzenszwalb-Huttenlocher), separable and linear-time.
-  function edt1d(f,n,d,v,z){
-    let first=-1;for(let i=0;i<n;i++)if(f[i]<1e19){first=i;break;}
-    if(first<0){for(let i=0;i<n;i++)d[i]=1e20;return;}
-    let k=0;v[0]=first;z[0]=-Infinity;z[1]=Infinity;
-    for(let q=first+1;q<n;q++){
-      if(f[q]>=1e19)continue;
-      let s=((f[q]+q*q)-(f[v[k]]+v[k]*v[k]))/(2*q-2*v[k]);
-      while(s<=z[k]){k--;s=((f[q]+q*q)-(f[v[k]]+v[k]*v[k]))/(2*q-2*v[k]);}
-      k++;v[k]=q;z[k]=s;z[k+1]=Infinity;
-    }
-    k=0;
-    for(let q=0;q<n;q++){while(z[k+1]<q)k++;const dx=q-v[k];d[q]=dx*dx+f[v[k]];}
-  }
-  function distanceField(mask,w,h,featureValue){
-    const n=w*h,inf=1e20,tmp=new Float64Array(n),out=new Float64Array(n),max=Math.max(w,h);
-    const f=new Float64Array(max),d=new Float64Array(max),v=new Int32Array(max),z=new Float64Array(max+1);
-    for(let x=0;x<w;x++){
-      for(let y=0;y<h;y++)f[y]=(mask[y*w+x]===featureValue)?0:inf;
-      edt1d(f,h,d,v,z);for(let y=0;y<h;y++)tmp[y*w+x]=d[y];
-    }
-    for(let y=0;y<h;y++){
-      const off=y*w;for(let x=0;x<w;x++)f[x]=tmp[off+x];
-      edt1d(f,w,d,v,z);for(let x=0;x<w;x++)out[off+x]=d[x];
-    }
-    return out;
-  }
-  function dilate(mask,w,h,r){const d=distanceField(mask,w,h,1),r2=r*r,out=new Uint8Array(mask.length);for(let i=0;i<out.length;i++)out[i]=(d[i]<=r2)?1:0;return out;}
-  function erode(mask,w,h,r){const d=distanceField(mask,w,h,0),r2=r*r,out=new Uint8Array(mask.length);for(let i=0;i<out.length;i++)out[i]=(mask[i]&&d[i]>r2)?1:0;return out;}
-  function closing(mask,w,h,r){return erode(dilate(mask,w,h,r),w,h,r);}
 
-  function components(mask,w,h,minArea=0,collectBoundary=false){
-    const n=w*h,labels=new Int32Array(n),queue=new Int32Array(n),result=[];let id=0;
-    for(let start=0;start<n;start++){
-      if(!mask[start]||labels[start])continue;
-      id++;let head=0,tail=0;queue[tail++]=start;labels[start]=id;
-      let area=0,minX=w,minY=h,maxX=0,maxY=0,upperHit=false;const boundary=[];
-      while(head<tail){
-        const p=queue[head++],x=p%w,y=(p-x)/w;area++;if(x<minX)minX=x;if(y<minY)minY=y;if(x>maxX)maxX=x;if(y>maxY)maxY=y;
-        let edge=false;
-        for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){
-          if(!dx&&!dy)continue;const xx=x+dx,yy=y+dy;
-          if(xx<0||xx>=w||yy<0||yy>=h){edge=true;continue;}
-          const q=yy*w+xx;if(!mask[q]){edge=true;continue;}if(labels[q]===0){labels[q]=id;queue[tail++]=q;}
-        }
-        if(edge&&collectBoundary)boundary.push(p);
-      }
-      result.push({id,area,minX,minY,maxX,maxY,upperHit,boundary:collectBoundary?boundary:null});
-    }
-    return {labels,items:result.filter(c=>c.area>=minArea)};
-  }
-  function removeSmall(mask,w,h,ppm,minArea){
-    const threshold=Math.max(1,Math.round(ppm*ppm*minArea));const cc=components(mask,w,h,0,false);const keep=new Uint8Array(mask.length);let removed=0,kept=0;
-    for(const c of cc.items){if(c.area<threshold)removed++;else kept++;}
-    for(let i=0;i<mask.length;i++){const id=cc.labels[i];if(id&&cc.items[id-1].area>=threshold)keep[i]=1;}
-    return {mask:keep,removed,kept};
-  }
-  function fillHoles(mask,w,h){
-    const n=w*h,seen=new Uint8Array(n),queue=new Int32Array(n);let head=0,tail=0;
-    const push=(p)=>{if(!seen[p]&&!mask[p]){seen[p]=1;queue[tail++]=p;}};
-    for(let x=0;x<w;x++){push(x);push((h-1)*w+x);}for(let y=0;y<h;y++){push(y*w);push(y*w+w-1);}
-    while(head<tail){const p=queue[head++],x=p%w,y=(p-x)/w;if(x>0)push(p-1);if(x+1<w)push(p+1);if(y>0)push(p-w);if(y+1<h)push(p+w);}
-    const out=new Uint8Array(mask.length);let holes=0;for(let i=0;i<n;i++){out[i]=mask[i]||!seen[i]?1:0;if(!mask[i]&&!seen[i])holes++;}
-    return {mask:out,holes};
-  }
-  function stats(mask,w,h){let minX=w,minY=h,maxX=-1,maxY=-1,sumX=0,sumY=0,area=0;for(let y=0;y<h;y++)for(let x=0;x<w;x++){if(mask[y*w+x]){area++;if(x<minX)minX=x;if(x>maxX)maxX=x;if(y<minY)minY=y;if(y>maxY)maxY=y;sumX+=x;sumY+=y;}}return {area,minX,minY,maxX,maxY,cx:area?sumX/area:0,cy:area?sumY/area:0,width:maxX-minX+1,height:maxY-minY+1};}
-  function segmentInside(mask,w,h,x1,y1,x2,y2){const len=Math.hypot(x2-x1,y2-y1),steps=Math.max(1,Math.ceil(len/3));for(let i=0;i<=steps;i++){const t=i/steps,x=Math.round(x1+(x2-x1)*t),y=Math.round(y1+(y2-y1)*t);if(x<0||x>=w||y<0||y>=h||!mask[y*w+x])return false;}return true;}
-  function drawCapsule(mask,w,h,x1,y1,x2,y2,r){const minX=Math.max(0,Math.floor(Math.min(x1,x2)-r)),maxX=Math.min(w-1,Math.ceil(Math.max(x1,x2)+r));const minY=Math.max(0,Math.floor(Math.min(y1,y2)-r)),maxY=Math.min(h-1,Math.ceil(Math.max(y1,y2)+r));const vx=x2-x1,vy=y2-y1,len2=vx*vx+vy*vy,r2=r*r;let add=0;
-    for(let y=minY;y<=maxY;y++)for(let x=minX;x<=maxX;x++){let t=len2?((x-x1)*vx+(y-y1)*vy)/len2:0;t=clamp(t,0,1);const dx=x-(x1+t*vx),dy=y-(y1+t*vy);const p=y*w+x;if(dx*dx+dy*dy<=r2&&!mask[p]){mask[p]=1;add++;}}
-    return add;
-  }
-  function detectNecks(mask,w,h,ppm,webWidth){
-    const radius=webWidth*ppm/2,core=erode(mask,w,h,radius),cc=components(core,w,h,MIN_CORE_MM2*ppm*ppm,true),cores=cc.items;
-    const added=[];const bucket=radius||1,maxGap=webWidth*ppm,maxGap2=maxGap*maxGap;
-    for(let ai=0;ai<cores.length;ai++)for(let bi=ai+1;bi<cores.length;bi++){
-      const a=cores[ai],b=cores[bi];const gx=Math.max(0,a.minX-b.maxX,b.minX-a.maxX),gy=Math.max(0,a.minY-b.maxY,b.minY-a.maxY);if(gx*gx+gy*gy>maxGap2)continue;
-      const grid=new Map();for(const p of b.boundary){const x=p%w,y=(p-x)/w,bx=Math.floor(x/bucket),by=Math.floor(y/bucket),key=bx+','+by;let arr=grid.get(key);if(!arr){arr=[];grid.set(key,arr);}arr.push(p);}
-      let best=maxGap2+1,p1=-1,p2=-1;
-      for(const q of a.boundary){const x=q%w,y=(q-x)/w,bx=Math.floor(x/bucket),by=Math.floor(y/bucket);for(let oy=-1;oy<=1;oy++)for(let ox=-1;ox<=1;ox++){const arr=grid.get((bx+ox)+','+(by+oy));if(!arr)continue;for(const p of arr){const xx=p%w,yy=(p-xx)/w,dx=x-xx,dy=y-yy,d=dx*dx+dy*dy;if(d<best){best=d;p1=q;p2=p;}}}}
-      if(p1<0||best>maxGap2)continue;const x1=p1%w,y1=(p1-x1)/w,x2=p2%w,y2=(p2-x2)/w;if(!segmentInside(mask,w,h,x1,y1,x2,y2))continue;
-      const add=drawCapsule(mask,w,h,x1,y1,x2,y2,radius);if(add)added.push({widthMm:webWidth,gapMm:Math.sqrt(best)/ppm,addedPixels:add,fromPx:[x1,y1],toPx:[x2,y2]});
-    }
-    return {mask,webs:added,cores:cores.length};
-  }
   async function processPipeline(budgetMm,budgetPass=0){
-    if(!state.file)return;const s=settings();
+    if(!state.job.file)return;const s=settings();
     // The size input is the LONG SIDE OF THE FINISHED BLANK, head included:
     // that is the part that gets cut and shipped. The head (boss, hole, neck)
     // and the +5/-3 reinforcement are ABSOLUTE millimetre geometry added after
@@ -174,10 +152,10 @@
     if(invalid){setStatus('설정값이 허용 범위를 벗어났습니다. 입력값을 확인하세요.','error');invalid.focus();return;}
     if(activeHeight<=10||activeWidth<=10){toast('최종 크기가 외곽 여유·탭보다 너무 작습니다.');return;}
     // A failed re-run must never expose stale geometry paired with a new image.
-    state.mask=null;state.autoMask=null;state.whitePaths=[];state.whiteAreaMm2=0;state.metrics=null;state.history=[];state.cutLoops=null;state.cutVectorInfo=null;state.dirty=false;state.busy=true;document.body.dataset.busy='1';els.fileInput.disabled=true;
+    state.geometry.mask=null;state.geometry.autoMask=null;state.geometry.whitePaths=[];state.geometry.whiteAreaMm2=0;state.geometry.metrics=null;state.editor.history=[];state.geometry.cutLoops=null;state.geometry.cutVectorInfo=null;state.job.dirty=false;state.job.busy=true;document.body.dataset.busy='1';els.fileInput.disabled=true;
     setEnabled(false);els.processBtn.disabled=true;updateWhiteInfo();resetKeyringInfo('계산 중…');setStatus('알파 마스크 정리 중…','busy');;await sleep();
     try{
-      const crop=state.croppedCanvas;
+      const crop=state.art.croppedCanvas;
       // Rasterise along the axis that will consume the budget (same choice the
       // ppm rule below makes on the thresholded bbox): wide artwork is built
       // to width, tall artwork to height.
@@ -205,16 +183,16 @@
       const padX=Math.ceil(Math.max(PAD_MM,safety)*ppm);
       const padY=Math.ceil(Math.max(PAD_MM,safety+KEYRING_HEAD_ROOM_MM)*ppm);
       const w=scaledW+padX*2,h=targetPx+padY*2;
-      const art=document.createElement('canvas');art.width=w;art.height=h;art.getContext('2d').drawImage(scaled,padX,padY);state.artCanvas=art;state.w=w;state.h=h;state.ppm=ppm;
+      const art=document.createElement('canvas');art.width=w;art.height=h;art.getContext('2d').drawImage(scaled,padX,padY);state.art.artCanvas=art;state.art.w=w;state.art.h=h;state.art.ppm=ppm;
       const cleaned={mask:new Uint8Array(w*h),removed:scaledCleaned.removed,kept:scaledCleaned.kept};
       for(let y=0;y<targetPx;y++)cleaned.mask.set(scaledCleaned.mask.subarray(y*scaledW,(y+1)*scaledW),(y+padY)*w+padX);
       // Unlike the cut silhouette, the white spot retains transparent holes.
       setStatus('화이트 0.3mm 침식 + 0.15mm 오프닝 벡터화 중…','busy');await sleep();
-      state.whitePaths=makeWhitePaths(cleaned.mask,w,h,ppm,WHITE_CHOKE_MM,WHITE_OPEN_MM);
-      state.whiteAreaMm2=pathsArea(state.whitePaths)/(ppm*ppm);
-      const filled=fillHoles(cleaned.mask,w,h);state.artMask=filled.mask;
+      state.geometry.whitePaths=makeWhitePaths(cleaned.mask,w,h,ppm,WHITE_CHOKE_MM,WHITE_OPEN_MM);
+      state.geometry.whiteAreaMm2=pathsArea(state.geometry.whitePaths)/(ppm*ppm);
+      const filled=fillHoles(cleaned.mask,w,h);state.geometry.artMask=filled.mask;
       ;setStatus('외곽 오프셋 및 목 연결 감지…','busy');await sleep();
-      let outline=dilate(state.artMask,w,h,s.offset*ppm);const beforeWebs=outline.slice();
+      let outline=dilate(state.geometry.artMask,w,h,s.offset*ppm);const beforeWebs=outline.slice();
       const neck=detectNecks(outline,w,h,ppm,s.webWidth);outline=neck.mask;
       ;setStatus('키링 헤드 자리 준비 중…','busy');await sleep();
       const baseStats=stats(outline,w,h);if(baseStats.area===0)throw new Error('실루엣 마스크가 비었습니다.');
@@ -225,16 +203,16 @@
       // island attach -> 0.1 mm open/close -> +5/-3 expand/shrink -> balance.
       // M2 keeps the RASTER pipeline untouched (mask, metrics and every
       // golden stay byte-identical); M3 feeds this into the cut path.
-      state.cutCfg=null;state.prefitLoops=null;
-      state.keyringInfo=computeKeyring(outline,w,h,ppm);
+      state.geometry.cutCfg=null;state.geometry.prefitLoops=null;
+      state.geometry.keyringInfo=computeKeyring(outline,w,h,ppm);
       // Land the FINISHED blank on the requested long side. The measured
       // overshoot (head + prep, all absolute mm) is subtracted from the
       // artwork budget and the pipeline re-runs; the residual is a contraction
       // (~4x smaller per pass: 70.95 -> 65.29 -> 64.92 -> 65.00 on 27.png), so
       // iterate while it exceeds the tolerance, bounded, and only items that
       // have not converged pay for the extra pass.
-      if(state.keyringInfo&&budgetPass<3){
-        const longSide=Math.max(state.keyringInfo.outerSizeMm[0],state.keyringInfo.outerSizeMm[1]);
+      if(state.geometry.keyringInfo&&budgetPass<3){
+        const longSide=Math.max(state.geometry.keyringInfo.outerSizeMm[0],state.geometry.keyringInfo.outerSizeMm[1]);
         if(Math.abs(longSide-s.targetHeight)>0.05){
           const next=activeHeight+(s.targetHeight-longSide);
           if(next>=10){
@@ -248,24 +226,24 @@
       // a narrow spire — 0/62 real images, but bounded by the 15 mm global
       // peak floor), shift the whole artwork down/right by the overflow and
       // keep the canvas: no raster, metric or export ever sees a clipped head.
-      const krShift=canvasShiftForKeyring(state.keyringInfo,w,h,ppm);
+      const krShift=canvasShiftForKeyring(state.geometry.keyringInfo,w,h,ppm);
       if(krShift[0]||krShift[1]){
         const shiftAll=(m)=>shiftMaskBy(m,w,h,krShift[0],krShift[1]);
-        cleaned.mask=shiftAll(cleaned.mask);state.artMask=shiftAll(state.artMask);outline=shiftAll(outline);
-        state.artCanvas=shiftCanvasBy(state.artCanvas,w,h,krShift[0],krShift[1]);
-        state.whitePaths=CutVector.shiftLoops(state.whitePaths,krShift[0],krShift[1]);
-        if(state.keyringInfo)shiftKeyringInfo(state.keyringInfo,krShift[0]/ppm,krShift[1]/ppm);
-        state.keyringShiftPx=krShift;
-      }else state.keyringShiftPx=[0,0];
+        cleaned.mask=shiftAll(cleaned.mask);state.geometry.artMask=shiftAll(state.geometry.artMask);outline=shiftAll(outline);
+        state.art.artCanvas=shiftCanvasBy(state.art.artCanvas,w,h,krShift[0],krShift[1]);
+        state.geometry.whitePaths=CutVector.shiftLoops(state.geometry.whitePaths,krShift[0],krShift[1]);
+        if(state.geometry.keyringInfo)shiftKeyringInfo(state.geometry.keyringInfo,krShift[0]/ppm,krShift[1]/ppm);
+        state.geometry.keyringShiftPx=krShift;
+      }else state.geometry.keyringShiftPx=[0,0];
       const gapRadius=(s.gap/2)*ppm;let closed=outline;if(s.gap>0)closed=closing(outline,w,h,gapRadius);
       let gapPixels=0;for(let i=0;i<closed.length;i++)if(closed[i]&&!outline[i])gapPixels++;
       // Cut vector: analytic keyring emitter — the reinforced outer plus the
       // 3 mm hole as an inner loop, in pixel space (cutLoopsOrTrace hands it
       // to the SVG/PDF/PNG exports; any brush edit falls back to a trace).
-      if(state.keyringInfo){
-        state.cutLoops=[keyringLoopToPx(state.keyringInfo.outerOut,ppm),keyringLoopToPx(state.keyringInfo.holeOut,ppm)];
-        state.cutVectorInfo={source:'keyring',points:state.cutLoops[0].length,holePoints:state.cutLoops[1].length,thetaRad:state.keyringInfo.thetaRad,iterations:state.keyringInfo.iterations,bridges:state.keyringInfo.bridges};
-      }else{state.cutLoops=null;state.cutVectorInfo=null;}
+      if(state.geometry.keyringInfo){
+        state.geometry.cutLoops=[keyringLoopToPx(state.geometry.keyringInfo.outerOut,ppm),keyringLoopToPx(state.geometry.keyringInfo.holeOut,ppm)];
+        state.geometry.cutVectorInfo={source:'keyring',points:state.geometry.cutLoops[0].length,holePoints:state.geometry.cutLoops[1].length,thetaRad:state.geometry.keyringInfo.thetaRad,iterations:state.geometry.keyringInfo.iterations,bridges:state.geometry.keyringInfo.bridges};
+      }else{state.geometry.cutLoops=null;state.geometry.cutVectorInfo=null;}
       // Body holes are filled BEFORE the head is rasterised: buildBaseOutline
       // keeps the largest loop plus bridged islands, so enclosed body holes are
       // not part of the keyring outer at all (illupdf semantics) — leaving one
@@ -283,28 +261,28 @@
       //     hanging hole is ~6.8 mm², far above the 1 mm² default, so it
       //     survives; fillHoles must never run after it or it plugs the hole.
       const filledBody=fillHoles(closed,w,h);
-      const rasterMask=state.keyringInfo?rasterizeKeyring(filledBody.mask,w,h,{outer:state.keyringInfo.outerOut,holePath:state.keyringInfo.holeOut},ppm):filledBody.mask;
-      try{if(location.search.includes('debug=1')){window.__preSmall=rasterMask;window.__whitePaths=state.whitePaths;}}catch(_){ }
+      const rasterMask=state.geometry.keyringInfo?rasterizeKeyring(filledBody.mask,w,h,{outer:state.geometry.keyringInfo.outerOut,holePath:state.geometry.keyringInfo.holeOut},ppm):filledBody.mask;
+      try{if(location.search.includes('debug=1')){window.__preSmall=rasterMask;window.__whitePaths=state.geometry.whitePaths;}}catch(_){ }
       const cleanedFinal=removeSmall(rasterMask,w,h,ppm,s.speck).mask;
-      const finalFilled={mask:cleanedFinal,holes:state.keyringInfo?0:filledBody.holes};
-      state.mask=finalFilled.mask;state.autoMask=state.mask.slice();state.history=[];
+      const finalFilled={mask:cleanedFinal,holes:state.geometry.keyringInfo?0:filledBody.holes};
+      state.geometry.mask=finalFilled.mask;state.geometry.autoMask=state.geometry.mask.slice();state.editor.history=[];
       const webAdded=beforeWebs.reduce((a,v,i)=>a+((!v&&outline[i])?1:0),0)/(ppm*ppm);
-      state.metrics={source:state.sourceName,activeArtworkHeightMm:activePxH/ppm,activeArtworkWidthMm:activePxW/ppm,pixelsPerMm:ppm,globalOuterOffsetMm:s.offset,targetOverallCutSizeMm:s.targetHeight,longSideRule:true,
-        actualCutSizeMm:null,componentsRemoved:cleaned.removed,componentsKept:cleaned.kept,initialHolesFilled:filled.holes,whiteChokeMm:WHITE_CHOKE_MM,whiteOpenMm:WHITE_OPEN_MM,whiteAreaMm2:state.whiteAreaMm2,whiteAlphaThreshold:s.alpha,whiteMinIslandAreaMm2:s.speck,whiteHolesPreserved:true,neckCoreCount:neck.cores,
+      state.geometry.metrics={source:state.job.sourceName,activeArtworkHeightMm:activePxH/ppm,activeArtworkWidthMm:activePxW/ppm,pixelsPerMm:ppm,globalOuterOffsetMm:s.offset,targetOverallCutSizeMm:s.targetHeight,longSideRule:true,
+        actualCutSizeMm:null,componentsRemoved:cleaned.removed,componentsKept:cleaned.kept,initialHolesFilled:filled.holes,whiteChokeMm:WHITE_CHOKE_MM,whiteOpenMm:WHITE_OPEN_MM,whiteAreaMm2:state.geometry.whiteAreaMm2,whiteAlphaThreshold:s.alpha,whiteMinIslandAreaMm2:s.speck,whiteHolesPreserved:true,neckCoreCount:neck.cores,
         detectedWebCount:neck.webs.length,detectedWebs:neck.webs.map(x=>({...x,fromPx:x.fromPx.map(v=>v/ppm),toPx:x.toPx.map(v=>v/ppm)})),neckWebAddedAreaMm2:webAdded,
         outlineWidthMm:baseStats.width/ppm,outlineHeightMm:baseStats.height/ppm,gapFillThresholdMm:s.gap,gapFillAreaMm2:gapPixels/(ppm*ppm),
-        keyringHoleCenterMm:state.keyringInfo?state.keyringInfo.holeCenterMm:null,keyringThetaRad:state.keyringInfo?state.keyringInfo.thetaRad:null,keyringIterations:state.keyringInfo?state.keyringInfo.iterations:null,keyringBridges:state.keyringInfo?state.keyringInfo.bridges:null,keyringOuterSizeMm:state.keyringInfo?state.keyringInfo.outerSizeMm:null,keyringOuterAreaMm2:state.keyringInfo?state.keyringInfo.outerAreaMm2:null,keyringShiftPx:state.keyringShiftPx,keyringHeadRoomMm:KEYRING_HEAD_ROOM_MM,keyringHoleVisiblePx:state.keyringInfo?state.keyringInfo.holeVisiblePx:null,keyringOuterPointsRaw:state.keyringInfo?state.keyringInfo.outer.length:null,keyringOuterPointsCut:state.keyringInfo?state.keyringInfo.outerOut.length:null,keyringHoleRingMm:state.keyringInfo?keyringHoleRingMm(state.keyringInfo):null,
-        cutVectorized:!!state.cutLoops,cutSimplifyTolMm:typeof CutVector!=='undefined'?CutVector.SIMPLIFY_TOL_MM:null,cutFitTolMm:typeof CutVector!=='undefined'?CutVector.FIT_TOL_MM:null,finalHolesFilled:finalFilled.holes};
+        keyringHoleCenterMm:state.geometry.keyringInfo?state.geometry.keyringInfo.holeCenterMm:null,keyringThetaRad:state.geometry.keyringInfo?state.geometry.keyringInfo.thetaRad:null,keyringIterations:state.geometry.keyringInfo?state.geometry.keyringInfo.iterations:null,keyringBridges:state.geometry.keyringInfo?state.geometry.keyringInfo.bridges:null,keyringOuterSizeMm:state.geometry.keyringInfo?state.geometry.keyringInfo.outerSizeMm:null,keyringOuterAreaMm2:state.geometry.keyringInfo?state.geometry.keyringInfo.outerAreaMm2:null,keyringShiftPx:state.geometry.keyringShiftPx,keyringHeadRoomMm:KEYRING_HEAD_ROOM_MM,keyringHoleVisiblePx:state.geometry.keyringInfo?state.geometry.keyringInfo.holeVisiblePx:null,keyringOuterPointsRaw:state.geometry.keyringInfo?state.geometry.keyringInfo.outer.length:null,keyringOuterPointsCut:state.geometry.keyringInfo?state.geometry.keyringInfo.outerOut.length:null,keyringHoleRingMm:state.geometry.keyringInfo?keyringHoleRingMm(state.geometry.keyringInfo):null,
+        cutVectorized:!!state.geometry.cutLoops,cutSimplifyTolMm:typeof CutVector!=='undefined'?CutVector.SIMPLIFY_TOL_MM:null,cutFitTolMm:typeof CutVector!=='undefined'?CutVector.FIT_TOL_MM:null,finalHolesFilled:finalFilled.holes};
       // Debug-only stage snapshot for pipeline reports (?debug=1): raw mask of
       // every conversion step plus the fitted vector loops in pixel coords.
-      try{if(location.search.includes('debug=1'))window.__stages={w,h,ppm,cleaned:cleaned.mask,outline:outline,closed:closed,final:finalFilled.mask,cutMask:cleanedFinal,vec:state.cutLoops,info:state.cutVectorInfo,keyring:state.keyringInfo,shiftPx:state.keyringShiftPx};}catch(_){ }
-      state.overlayCanvas=document.createElement('canvas');state.overlayCanvas.width=w;state.overlayCanvas.height=h;
-      state.dirty=JSON.stringify(s)!==JSON.stringify(settings());
+      try{if(location.search.includes('debug=1'))window.__stages={w,h,ppm,cleaned:cleaned.mask,outline:outline,closed:closed,final:finalFilled.mask,cutMask:cleanedFinal,vec:state.geometry.cutLoops,info:state.geometry.cutVectorInfo,keyring:state.geometry.keyringInfo,shiftPx:state.geometry.keyringShiftPx};}catch(_){ }
+      state.art.overlayCanvas=document.createElement('canvas');state.art.overlayCanvas.width=w;state.art.overlayCanvas.height=h;
+      state.job.dirty=JSON.stringify(s)!==JSON.stringify(settings());
       ;render();refreshMetrics();setEnabled(true);els.undoBtn.disabled=true;els.processBtn.disabled=false;$('workflowStep3').disabled=false;$('workflowStep4').disabled=false;syncTintSlider();updateWhiteInfo();updateKeyringInfo();
-      if(state.dirty){markPipelineDirty();}else if(!state.whitePaths.length){setStatus('화이트 영역이 없습니다. 제거 기준과 침식 후 형상을 확인하세요.','error');}
+      if(state.job.dirty){markPipelineDirty();}else if(!state.geometry.whitePaths.length){setStatus('화이트 영역이 없습니다. 제거 기준과 침식 후 형상을 확인하세요.','error');}
       else{setStatus('처리 완료 · 브러시/지우개로 직접 수정할 수 있습니다.');}toast('파이프라인 완료');
-    }catch(err){console.error(err);resetKeyringInfo('계산 실패');setStatus('오류: '+(err.message||err),'error');els.processBtn.disabled=false;setEnabled(!!state.mask);}
-    finally{state.busy=false;delete document.body.dataset.busy;els.fileInput.disabled=false;}
+    }catch(err){console.error(err);resetKeyringInfo('계산 실패');setStatus('오류: '+(err.message||err),'error');els.processBtn.disabled=false;setEnabled(!!state.geometry.mask);}
+    finally{state.job.busy=false;delete document.body.dataset.busy;els.fileInput.disabled=false;}
   }
 
   // Background regions the border flood cannot reach ARE the holes; counting
@@ -326,45 +304,29 @@
     }
     return count;
   }
-  function maskStats(){if(!state.mask)return null;const s=stats(state.mask,state.w,state.h),cc=components(state.mask,state.w,state.h,0,false);const noHoles=fillHoles(state.mask,state.w,state.h);let holePixels=0;for(let i=0;i<state.mask.length;i++)if(noHoles.mask[i]&&!state.mask[i])holePixels++;
+  function maskStats(){if(!state.geometry.mask)return null;const s=stats(state.geometry.mask,state.art.w,state.art.h),cc=components(state.geometry.mask,state.art.w,state.art.h,0,false);const noHoles=fillHoles(state.geometry.mask,state.art.w,state.art.h);let holePixels=0;for(let i=0;i<state.geometry.mask.length;i++)if(noHoles.mask[i]&&!state.geometry.mask[i])holePixels++;
     // A keyring is supposed to carry exactly one hole (the 3 mm hanging hole);
     // any other count is a defect, so PASS now means components===1 and
     // holes===expectedHoles instead of holes===0.
     // Rasterising two boundaries that sit ~0.1 mm apart (the hole's lower arc
     // and the neck edge, 07.png) can leave a 9-px crack that reads as a second
     // enclosed region, so only regions at or above the speck threshold count.
-    const minHolePx=Math.max(1,Math.round(state.ppm*state.ppm*(state.metrics&&state.metrics.whiteMinIslandAreaMm2||1)));
-    const expectedHoles=state.keyringInfo&&state.keyringInfo.holeVisiblePx?1:0;
-    return {...s,components:cc.items.length,holes:enclosedRegionCount(state.mask,state.w,state.h,minHolePx),holePixels,expectedHoles};}
-  function refreshMetrics(){if(!state.mask)return;const m=maskStats(),ppm=state.ppm,actualH=m.height/ppm,actualW=m.width/ppm;state.metrics.actualCutSizeMm=[actualW,actualH];const pass=m.components===1&&m.holes===m.expectedHoles;els.metricStatus.textContent=pass?'PASS':'검토 필요';els.metricStatus.style.color=pass?'#15976f':'#d28524';els.metricStatus.title='';els.metricSize.textContent=`${actualW.toFixed(1)} × ${actualH.toFixed(1)} mm`;els.metricComponents.textContent=String(m.components);els.metricHoles.textContent=String(m.holes);els.metricWebs.textContent=String(state.metrics.detectedWebCount||0);}
+    const minHolePx=Math.max(1,Math.round(state.art.ppm*state.art.ppm*(state.geometry.metrics&&state.geometry.metrics.whiteMinIslandAreaMm2||1)));
+    const expectedHoles=state.geometry.keyringInfo&&state.geometry.keyringInfo.holeVisiblePx?1:0;
+    return {...s,components:cc.items.length,holes:enclosedRegionCount(state.geometry.mask,state.art.w,state.art.h,minHolePx),holePixels,expectedHoles};}
+  function refreshMetrics(){if(!state.geometry.mask)return;const m=maskStats(),ppm=state.art.ppm,actualH=m.height/ppm,actualW=m.width/ppm;state.geometry.metrics.actualCutSizeMm=[actualW,actualH];const pass=m.components===1&&m.holes===m.expectedHoles;els.metricStatus.textContent=pass?'PASS':'검토 필요';els.metricStatus.style.color=pass?'#15976f':'#d28524';els.metricStatus.title='';els.metricSize.textContent=`${actualW.toFixed(1)} × ${actualH.toFixed(1)} mm`;els.metricComponents.textContent=String(m.components);els.metricHoles.textContent=String(m.holes);els.metricWebs.textContent=String(state.geometry.metrics.detectedWebCount||0);}
   let renderQueued=false;
-  function scheduleRender(){if(renderQueued)return;renderQueued=true;requestAnimationFrame(()=>{renderQueued=false;render();});}
-  function render(){if(!state.mask||!state.artCanvas)return;const canvas=els.canvas,ctx=canvas.getContext('2d');canvas.width=state.w;canvas.height=state.h;ctx.clearRect(0,0,state.w,state.h);if(state.showArt)ctx.drawImage(state.artCanvas,0,0);
-    const id=ctx.createImageData(state.w,state.h),d=id.data,w=state.w,h=state.h,m=state.mask;
-    for(let y=0;y<h;y++)for(let x=0;x<w;x++){const i=y*w+x;if(!m[i])continue;const p=i*4;const edge=(x===0||x===w-1||y===0||y===h-1||!m[i-1]||!m[i+1]||!m[i-w]||!m[i+w]);if(edge){d[p]=242;d[p+1]=26;d[p+2]=155;d[p+3]=255;}else{d[p]=36;d[p+1]=178;d[p+2]=139;d[p+3]=42;}}
-    state.overlayCanvas.getContext('2d').putImageData(id,0,0);if(state.showCut)ctx.drawImage(state.overlayCanvas,0,0);
-    if(state.showWhite&&els.whitePreview.checked&&state.whitePaths.length){
-      ctx.beginPath();appendCanvasPaths(ctx,state.whitePaths);
-      // The tint drives the alpha so 40% white looks like 40% on screen too.
-      ctx.fillStyle=`rgba(40,184,222,${(0.06+0.26*(activeTintPercent()/100)).toFixed(3)})`;ctx.fill('evenodd');
-      ctx.strokeStyle='rgba(18,161,204,.9)';ctx.lineWidth=Math.max(1,1.5*state.w/Math.max(canvas.clientWidth,1));ctx.stroke();
-    }
-    if(state.cursor&&state.tool){const r=Number(els.brushSize.value)*state.ppm/2;ctx.beginPath();ctx.arc(state.cursor.x,state.cursor.y,r,0,Math.PI*2);ctx.strokeStyle=state.tool==='brush'?'#0c9c75':'#cc6671';ctx.lineWidth=Math.max(1,2*state.w/canvas.clientWidth);ctx.setLineDash([5,4]);ctx.stroke();ctx.setLineDash([]);}
-    els.canvasWrap.classList.add('has-image');els.canvasWrap.classList.remove('empty-state');
-  }
-  function drawBrushSegment(a,b,mode){const r=Number(els.brushSize.value)*state.ppm/2;drawCapsule(state.mask,state.w,state.h,a.x,a.y,b.x,b.y,r);if(mode==='eraser'){
-      // Clear the same capsule region after the additive helper has filled it.
-      const minX=Math.max(0,Math.floor(Math.min(a.x,b.x)-r)),maxX=Math.min(state.w-1,Math.ceil(Math.max(a.x,b.x)+r)),minY=Math.max(0,Math.floor(Math.min(a.y,b.y)-r)),maxY=Math.min(state.h-1,Math.ceil(Math.max(a.y,b.y)+r));const vx=b.x-a.x,vy=b.y-a.y,len2=vx*vx+vy*vy,r2=r*r;
-      for(let y=minY;y<=maxY;y++)for(let x=minX;x<=maxX;x++){let t=len2?((x-a.x)*vx+(y-a.y)*vy)/len2:0;t=clamp(t,0,1);const dx=x-(a.x+t*vx),dy=y-(a.y+t*vy);if(dx*dx+dy*dy<=r2)state.mask[y*state.w+x]=0;}
-    }}
-  function eventPoint(e){const r=els.canvas.getBoundingClientRect();return {x:(e.clientX-r.left)*state.w/r.width,y:(e.clientY-r.top)*state.h/r.height};}
-  function saveHistory(){state.history.push(state.mask.slice());if(state.history.length>12)state.history.shift();els.undoBtn.disabled=false;}
-  function pointerDown(e){if(!state.mask||e.button!==0)return;e.preventDefault();els.canvas.setPointerCapture(e.pointerId);saveHistory();state.painting=true;state.lastPoint=eventPoint(e);drawBrushSegment(state.lastPoint,state.lastPoint,state.tool);render();}
-  function pointerMove(e){if(!state.mask)return;const p=eventPoint(e);state.cursor=p;if(state.painting){drawBrushSegment(state.lastPoint,p,state.tool);state.lastPoint=p;scheduleRender();}else scheduleRender();}
-  function pointerUp(){if(!state.painting)return;state.painting=false;state.lastPoint=null;render();refreshMetrics();setStatus('수정됨 · 검사 지표를 확인하세요.');}
-  function undo(){if(!state.history.length)return;state.mask=state.history.pop();render();refreshMetrics();els.undoBtn.disabled=!state.history.length;toast('한 단계 되돌렸습니다.');}
-  function resetEdits(){if(!state.autoMask)return;state.mask=state.autoMask.slice();state.history=[];render();refreshMetrics();els.undoBtn.disabled=true;setStatus('자동 파이프라인 결과로 되돌렸습니다.');}
-  function setTool(tool){state.tool=tool;els.brushTool.classList.toggle('active',tool==='brush');els.eraserTool.classList.toggle('active',tool==='eraser');render();}
+  
+  
+  
+  
+  
+  
+  
+  
+  
+  
+  function setTool(tool){state.editor.tool=tool;els.brushTool.classList.toggle('active',tool==='brush');els.eraserTool.classList.toggle('active',tool==='eraser');render();}
 
   // mm-space helpers for the keyring stage. Mask space is Y DOWN, which
   // matches keyring.js's convention; theta is therefore the mirror image of
@@ -576,122 +538,42 @@
     out.__untied=untiedOuter.moved+untiedHole.moved;
     return out;
   }
-  function boundaryLoops(mask,w,h){
-    const edgeStarts=[],edgeEnds=[],edgeDirs=[],starts=new Map();
-    const add=(sx,sy,ex,ey,dir)=>{const a=sy*(w+1)+sx,b=ey*(w+1)+ex,id=edgeStarts.length;edgeStarts.push(a);edgeEnds.push(b);edgeDirs.push(dir);let ar=starts.get(a);if(!ar){ar=[];starts.set(a,ar);}ar.push(id);};
-    for(let y=0;y<h;y++)for(let x=0;x<w;x++){const p=y*w+x;if(!mask[p])continue;
-      if(y===0||!mask[p-w])add(x,y,x+1,y,0);
-      if(x===w-1||!mask[p+1])add(x+1,y,x+1,y+1,1);
-      if(y===h-1||!mask[p+w])add(x+1,y+1,x,y+1,2);
-      if(x===0||!mask[p-1])add(x,y+1,x,y,3);
-    }
-    const used=new Uint8Array(edgeStarts.length),loops=[];const priority=[1,0,3,2];
-    for(let start=0;start<edgeStarts.length;start++){if(used[start])continue;let id=start,ring=[],guard=0;const startV=edgeStarts[start];
-      while(!used[id]&&guard++<edgeStarts.length+10){used[id]=1;const v=edgeStarts[id];ring.push([v%(w+1),Math.floor(v/(w+1))]);const end=edgeEnds[id];if(end===startV)break;const opts=starts.get(end)||[];let next=-1;for(const want of priority){next=opts.find(q=>!used[q]&&edgeDirs[q]===((edgeDirs[id]+want)%4));if(next!==undefined)break;next=-1;}if(next<0)break;id=next;}
-      if(ring.length>=4){const simplified=[];for(let i=0;i<ring.length;i++){const prev=ring[(i+ring.length-1)%ring.length],cur=ring[i],nxt=ring[(i+1)%ring.length];const dx1=Math.sign(cur[0]-prev[0]),dy1=Math.sign(cur[1]-prev[1]),dx2=Math.sign(nxt[0]-cur[0]),dy2=Math.sign(nxt[1]-cur[1]);if(dx1!==dx2||dy1!==dy2)simplified.push(cur);}if(simplified.length>=3)loops.push(simplified);}
-    }
-    return loops;
-  }
-  // Offset the cleaned alpha geometry in sub-pixel vector coordinates. This
-  // gives a true 0.3 mm erosion rather than rounding the choke to whole pixels,
-  // and the follow-up 0.15 mm opening (shrink then regrow) deletes hairline
-  // spikes from the plate. All rings offset together, so holes grow correctly.
-  function makeWhitePaths(mask,w,h,ppm,chokeMm,openMm=0){
-    if(typeof ClipperLib==='undefined')throw new Error('벡터 오프셋 라이브러리를 불러오지 못했습니다.');
-    const loops=boundaryLoops(mask,w,h),scale=1000;if(!loops.length)return [];
-    const subject=loops.map(r=>r.map(([x,y])=>({X:Math.round(x*scale),Y:Math.round(y*scale)})));
-    const run=(paths,delta)=>{
-      const offset=new ClipperLib.ClipperOffset(2,25),out=new ClipperLib.Paths();
-      offset.AddPaths(paths,ClipperLib.JoinType.jtRound,ClipperLib.EndType.etClosedPolygon);
-      offset.Execute(out,delta);
-      return out.filter(r=>r.length>=3);
-    };
-    // Erode the silhouette under the cut edge first...
-    let result=run(subject,-chokeMm*ppm*scale);
-    // ...then open it: shrink and regrow by the opening radius so thin spikes and
-    // hairline fingers narrower than twice the radius drop out of the plate,
-    // while the bulk of the shape returns to the eroded outline.
-    if(openMm>0&&result.length){
-      const shrunk=run(result,-openMm*ppm*scale);
-      if(shrunk.length)result=run(shrunk,+openMm*ppm*scale);
-    }
-    return result.map(r=>r.map(p=>[p.X/scale,p.Y/scale]));
-  }
-  function pathsArea(paths){let area=0;for(const ring of paths){for(let i=0;i<ring.length;i++){const a=ring[i],b=ring[(i+1)%ring.length];area+=(a[0]*b[1]-b[0]*a[1])/2;}}return Math.abs(area);}
-  function appendCanvasPaths(ctx,paths){for(const r of paths){if(!r.length)continue;ctx.moveTo(r[0][0],r[0][1]);for(let i=1;i<r.length;i++){const p=r[i];if(p[0]==='C')ctx.bezierCurveTo(p[1],p[2],p[3],p[4],p[5],p[6]);else ctx.lineTo(p[0],p[1]);}ctx.closePath();}}
-  function pathsToSvg(paths){const n=x=>String(Math.round(x*1000)/1000);return paths.filter(r=>r.length>=3).map(r=>`M ${n(r[0][0])} ${n(r[0][1])} `+r.slice(1).map(p=>p[0]==='C'?`C ${n(p[1])} ${n(p[2])} ${n(p[3])} ${n(p[4])} ${n(p[5])} ${n(p[6])}`:`L ${n(p[0])} ${n(p[1])}`).join(' ')+' Z').join(' ');}
-  function updateWhiteInfo(){
-    if(!els.whiteInfo)return;
-    if(!state.mask){els.whiteInfo.textContent='';return;}
-    els.whiteInfo.textContent=state.whitePaths.length?`화이트 면적 ${state.whiteAreaMm2.toFixed(2)} mm² · 작은 섬 ${state.metrics.componentsRemoved}개 제거.`:'화이트 영역이 없습니다. 작은 조각 제거 기준과 입력 이미지를 확인하세요.';
-  }
+
+
+
+
+  
   function resetKeyringInfo(label='처리 후 계산'){
     els.keyringInfo.textContent=label;els.keyringMeta.textContent='구멍·보스 위치는 처리 후 표시';
   }
   function updateKeyringInfo(){
-    const kr=state.keyringInfo;
+    const kr=state.geometry.keyringInfo;
     if(!kr){els.keyringInfo.textContent='미장착';els.keyringMeta.textContent='키링 헤드 계산 실패 — 실루엣 형상을 확인하세요.';return;}
     els.keyringInfo.textContent=`구멍 (${kr.holeCenterMm[0].toFixed(2)}, ${kr.holeCenterMm[1].toFixed(2)}) mm · 회전 ${(kr.thetaRad*180/Math.PI).toFixed(3)}° · 반복 ${kr.iterations}회${kr.converged?'':'(미수렴)'}${kr.bridges?` · 브리지 ${kr.bridges}개`:''}`;
     const ring=keyringHoleRingMm(kr);
     els.keyringMeta.textContent=`외곽 ${kr.outerSizeMm[0].toFixed(1)} × ${kr.outerSizeMm[1].toFixed(1)} mm · 면적 ${kr.outerAreaMm2.toFixed(1)} mm² · 구멍 r${kr.holeRadiusMm} mm(주변 재료 ${ring==null?'—':ring.toFixed(2)+' mm'}) · 보스 r${kr.bossRadiusMm} mm · 목 폭 ${settings().webWidth} mm · 상단 여유 ${KEYRING_HEAD_ROOM_MM} mm`;
   }
   function markPipelineDirty(){
-    if(!state.mask)return;state.dirty=true;resetKeyringInfo('다시 실행 필요');[els.pdfBtn,els.svgBtn,els.pngBtn,els.jsonBtn].forEach(x=>x.disabled=true);
+    if(!state.geometry.mask)return;state.job.dirty=true;resetKeyringInfo('다시 실행 필요');[els.pdfBtn,els.svgBtn,els.pngBtn,els.jsonBtn].forEach(x=>x.disabled=true);
     setStatus('파이프라인 설정이 변경되었습니다. 다시 실행한 뒤 내보내세요.','error');
   }
-  function rawSpotNames(){
-    return {white:(els.whiteSwatch.value==='custom'?els.whiteCustom.value:els.whiteSwatch.value).trim(),cut:els.cutSwatch.value.trim()};
-  }
-  function spotNames(){
-    const {white,cut}=rawSpotNames();
-    const reserved=new Set(['all','none','cyan','magenta','yellow','black']);
-    for(const [label,name] of [['화이트',white],['칼선',cut]]){
-      if(!name)throw new Error(label+' 스와치 이름을 입력해 주세요.');
-      if(!/^[\x20-\x7e]+$/.test(name)||new TextEncoder().encode(name).length>127)throw new Error(label+' 스와치 이름은 영문·숫자·일반 기호로 127자 이내로 입력해 주세요.');
-      if(reserved.has(name.toLowerCase()))throw new Error(label+' 스와치 이름은 PDF 예약 색상명(All, None, Cyan, Magenta, Yellow, Black)을 사용할 수 없습니다.');
-    }
-    if(white===cut)throw new Error('화이트와 칼선에는 서로 다른 스와치 이름을 사용해 주세요.');
-    return {white,cut};
-  }
+  
+  
   // White ink tint. 100% is a full opaque plate; lower values lay down a
   // translucent white, which the /Separation component carries directly.
   // The work list (batchStore records) owns one white density per item: the
   // record's whiteTint field. The edit-toolbar slider edits the active item's
   // value; items without a record yet (and single mode) use tintDefault.
-  function activeRecord(){
-    return batchFiles.length>1&&batchStore.active>=0?batchStore.ref(batchStore.active):null;
-  }
-  function activeTintPercent(){
-    const r=activeRecord();
-    return r&&Number.isFinite(r.whiteTint)?Math.max(0,Math.min(100,r.whiteTint)):tintDefault;
-  }
-  function syncTintSlider(){
-    if(els.editWhiteTint)els.editWhiteTint.value=String(activeTintPercent());
-    updateWhiteTintLabel();
-    updateTintScope();
-  }
+  
+  
+  
   // The slider lives in the edit UI and always edits exactly one work object:
   // the active batch record, or the single-job default when there is no list.
-  function updateTintScope(){
-    if(!els.editTintLabel)return;
-    const many=batchFiles.length>1;
-    els.editTintLabel.textContent=many&&batchStore.active>=0
-      ?`화이트 농도 · 항목 ${batchStore.active+1}/${batchFiles.length}`:'화이트 농도';
-  }
-  function updateWhiteTintLabel(){
-    const v=activeTintPercent();
-    if(els.editWhiteTintText)els.editWhiteTintText.textContent=v.toFixed(0)+'%';
-    if(els.editWhiteTint)els.editWhiteTint.setAttribute('aria-valuetext',v.toFixed(0)+' 퍼센트');
-  }
-  function filenameStem(value){
-    const name=String(value||'').trim().replace(/\.(?:pdf|svg|png|json)$/i,'').replace(/[\\/:*?"<>|\x00-\x1f]/g,'_').replace(/[. ]+$/g,'').trim();
-    return Array.from(name||'outline-studio').slice(0,120).join('');
-  }
-  function download(name,blob){const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),1200);}
-  // Keep the padded editing workspace intact, but trim saved artwork to the
-  // final cutline bounds (plus one raster pixel so the 0.2mm stroke is not clipped).
-  function exportCrop(){return cropBoxFor(state.mask,state.w,state.h);}
-  function cropCanvas(source,b){const c=document.createElement('canvas');c.width=b.width;c.height=b.height;c.getContext('2d').drawImage(source,b.left,b.top,b.width,b.height,0,0,b.width,b.height);return c;}
+  
+  
+
+  
+
   function shiftPaths(paths,b){return CutVector.shiftLoops(paths,-b.left,-b.top);}
   // Vector cut contour when the mask is untouched by the brush; painting always
   // falls back to tracing the edited mask so edits export exactly as drawn.
@@ -705,56 +587,19 @@
   // the trace goes through the same RDP tolerance the vector chain uses, with
   // a 1.5 px floor so pixel quantisation dies at low resolutions too (0.1 mm
   // at the corpus's ~32 px/mm, 0.5 mm at a coarse 3 px/mm web image).
-  function tracedCutLoops(mask,w,h,ppm){const tolPx=Math.max(CutVector.SIMPLIFY_TOL_MM*(ppm||state.ppm||1),1.5);return boundaryLoops(mask,w,h).map(lp=>CutVector.simplifyLoop(lp,tolPx));}
-  function cutLoopsOrTrace(mask,w,h){if(state.cutLoops&&state.history.length===0&&mask===state.mask&&w===state.w&&h===state.h&&!location.search.includes('vec=0'))return state.cutLoops;
-    return tracedCutLoops(mask,w,h,state.ppm);}
+  function tracedCutLoops(mask,w,h,ppm){const tolPx=Math.max(CutVector.SIMPLIFY_TOL_MM*(ppm||state.art.ppm||1),1.5);return boundaryLoops(mask,w,h).map(lp=>CutVector.simplifyLoop(lp,tolPx));}
+  function cutLoopsOrTrace(mask,w,h){if(state.geometry.cutLoops&&state.editor.history.length===0&&mask===state.geometry.mask&&w===state.art.w&&h===state.art.h&&!location.search.includes('vec=0'))return state.geometry.cutLoops;
+    return tracedCutLoops(mask,w,h,state.art.ppm);}
   // Vectorize only the pixels a raster morphology ADDED (closing gap fills and
   // junction-blend slivers) so the vector chain matches the shipped mask
   // behaviour exactly, including its pixel-centred fill threshold.
-  function rasterPatchLoopsMm(big,small,w,h,ppm){const diff=new Uint8Array(w*h);for(let i=0;i<diff.length;i++)diff[i]=big[i]&&!small[i]?1:0;
-    return boundaryLoops(diff,w,h).map(lp=>CutVector.simplifyLoop(lp.map(p=>[p[0]/ppm,p[1]/ppm]),CutVector.SIMPLIFY_TOL_MM));}
-  function exportSvg(){
-    if(!state.mask||state.dirty)return;setStatus('SVG 벡터 경로 생성 중…','busy');setTimeout(()=>{try{
-      const names=spotNames(),box=exportCrop(),cut=pathsToSvg(shiftPaths(cutLoopsOrTrace(state.mask,state.w,state.h),box)),white=pathsToSvg(shiftPaths(state.whitePaths,box));
-      const width=box.width/state.ppm,height=box.height/state.ppm,art=cropCanvas(state.artCanvas,box),artUrl=art.toDataURL('image/png');
-      const svg=`<svg xmlns="http://www.w3.org/2000/svg" width="${width.toFixed(4)}mm" height="${height.toFixed(4)}mm" viewBox="0 0 ${box.width} ${box.height}"><metadata>SVG spot names are labels only. Use the PDF for real Separation color spaces. Illustrator: open SVG then Object &gt; Release to Layers (Build) to split Artwork/White/Cutline groups into layers. PDF OCG layers show in Acrobat, not as Illustrator layers.</metadata><g id="Artwork"><image x="0" y="0" width="${box.width}" height="${box.height}" href="${artUrl}"/></g><g id="White" data-spot-name="${escapeHtml(names.white)}"><path d="${white}" fill="#ffffff" fill-rule="evenodd"/></g><g id="Cutline" data-spot-name="${escapeHtml(names.cut)}"><path d="${cut}" fill="none" stroke="#f21a9b" stroke-width="${(0.2*state.ppm).toFixed(3)}" stroke-linejoin="round" stroke-linecap="round"/></g></svg>`;
-      download(filenameStem(els.outputName.value)+'.svg',new Blob([svg],{type:'image/svg+xml'}));setStatus('SVG 다운로드 완료 · Illustrator에서 Release to Layers로 3레이어 분리하세요.');
-    }catch(e){console.error(e);setStatus('SVG 생성 실패: '+e.message,'error');toast(e.message);}},30);
-  }
-  async function exportPdf(){
-    if(!state.mask||state.dirty)return;
-    try{
-      const names=spotNames(),fileName=filenameStem(els.outputName.value)+'.pdf';if(!state.whitePaths.length)throw new Error('화이트 영역이 없습니다. 작은 조각 제거 기준을 확인해 주세요.');
-      const box=exportCrop(),cutPaths=shiftPaths(cutLoopsOrTrace(state.mask,state.w,state.h),box),whitePaths=shiftPaths(state.whitePaths,box);if(!cutPaths.length)throw new Error('칼선이 비어 있습니다.');
-      const artwork=cropCanvas(state.artCanvas,box);
-      setStatus('화이트·칼선 스팟 PDF 생성 중…','busy');els.pdfBtn.disabled=true;await sleep();
-      const blob=await OutlinePDF.create({artwork,width:box.width,height:box.height,pixelsPerMm:state.ppm,whitePaths,cutPaths,whiteName:names.white,cutName:names.cut,whiteTint:activeTintPercent()});
-      download(fileName,blob);setStatus('PDF 다운로드 완료 · RIP에서 스팟과 인쇄 순서를 확인하세요.');
-    }catch(e){console.error(e);setStatus('PDF 생성 실패: '+e.message,'error');toast(e.message);}
-    finally{els.pdfBtn.disabled=!state.mask||state.dirty;}
-  }
-  function exportPng(){if(!state.mask||state.dirty)return;const box=exportCrop(),c=document.createElement('canvas');c.width=box.width;c.height=box.height;const ctx=c.getContext('2d');ctx.beginPath();appendCanvasPaths(ctx,shiftPaths(state.whitePaths,box));ctx.fillStyle='#fff';ctx.fill('evenodd');ctx.drawImage(state.artCanvas,box.left,box.top,box.width,box.height,0,0,box.width,box.height);const loops=shiftPaths(cutLoopsOrTrace(state.mask,state.w,state.h),box);ctx.beginPath();appendCanvasPaths(ctx,loops);ctx.strokeStyle='#f21a9b';ctx.lineWidth=Math.max(2,.2*state.ppm);ctx.lineJoin='round';ctx.stroke();c.toBlob(b=>{if(b)download(filenameStem(els.outputName.value)+'.png',b);else toast('PNG 생성에 실패했습니다.');},'image/png');}
-  function exportJson(){if(!state.mask||state.dirty)return;const current=maskStats();const {white,cut}=rawSpotNames();const report={...state.metrics,keyringInfo:state.keyringInfo?{holeCenterMm:state.keyringInfo.holeCenterMm,thetaRad:state.keyringInfo.thetaRad,iterations:state.keyringInfo.iterations,bridges:state.keyringInfo.bridges,outerSizeMm:state.keyringInfo.outerSizeMm,outerAreaMm2:state.keyringInfo.outerAreaMm2,converged:state.keyringInfo.converged}:null,source:state.sourceName,actualCutSizeMm:[current.width/state.ppm,current.height/state.ppm],connectedComponents:current.components,internalHoles:current.holes,manualEdits:state.history.length>0,whiteSpotName:white,cutSpotName:cut,clientOnly:true};download(filenameStem(els.outputName.value)+'.json',new Blob([JSON.stringify(report,null,2)],{type:'application/json'}));}
-  function cropBoxFor(mask,w,h){let minX=w,minY=h,maxX=-1,maxY=-1;for(let y=0;y<h;y++)for(let x=0;x<w;x++)if(mask[y*w+x]){if(x<minX)minX=x;if(x>maxX)maxX=x;if(y<minY)minY=y;if(y>maxY)maxY=y;}if(maxX<minX)throw new Error('칼선 경계가 비어 있습니다.');const left=Math.max(0,minX-1),top=Math.max(0,minY-1),right=Math.min(w,maxX+2),bottom=Math.min(h,maxY+2);return {left,top,width:right-left,height:bottom-top};}
-  async function canvasFromBlob(blob,w,h){const bmp=await createImageBitmap(blob);const c=document.createElement('canvas');c.width=w;c.height=h;c.getContext('2d').drawImage(bmp,0,0);bmp.close();return c;}
-  // Re-derive the white plate from the painted alpha matte and intersect it with
-  // the plate imported from the source, so the white can never overhang the
-  // visible artwork. Opaque pages (no matte) keep the imported plate as-is.
-  function refineWhiteToAlpha(item){
-    const canvas=item.artwork;
-    if(!canvas||!item.whitePaths||!item.whitePaths.length)return null;
-    const w=canvas.width,h=canvas.height;
-    const data=canvas.getContext('2d').getImageData(0,0,w,h).data;
-    let ones=0;const mask=new Uint8Array(w*h);
-    for(let i=0,p=3;i<mask.length;i++,p+=4)if(data[p]>8){mask[i]=1;ones++;}
-    if(ones>=w*h*0.985)return null;
-    const matteWhite=makeWhitePaths(mask,w,h,item.pixelsPerMm,WHITE_CHOKE_MM,WHITE_OPEN_MM);
-    if(!matteWhite.length)return null;
-    const both=window.OutlinePdfImport.chokeWhitePaths(matteWhite,item.pixelsPerMm,item.whitePaths,0,0);
-    return both.length?both:null;
-  }
-  // PDFs imported through "완성된 PDF 추가" skip the PNG pipeline entirely:
-  // they already carry artwork + white + cut paths.
+
+  
+  
+  
+  function exportJson(){if(!state.geometry.mask||state.job.dirty)return;const current=maskStats();const {white,cut}=rawSpotNames();const report={...state.geometry.metrics,keyringInfo:state.geometry.keyringInfo?{holeCenterMm:state.geometry.keyringInfo.holeCenterMm,thetaRad:state.geometry.keyringInfo.thetaRad,iterations:state.geometry.keyringInfo.iterations,bridges:state.geometry.keyringInfo.bridges,outerSizeMm:state.geometry.keyringInfo.outerSizeMm,outerAreaMm2:state.geometry.keyringInfo.outerAreaMm2,converged:state.geometry.keyringInfo.converged}:null,source:state.job.sourceName,actualCutSizeMm:[current.width/state.art.ppm,current.height/state.art.ppm],connectedComponents:current.components,internalHoles:current.holes,manualEdits:state.editor.history.length>0,whiteSpotName:white,cutSpotName:cut,clientOnly:true};download(filenameStem(els.outputName.value)+'.json',new Blob([JSON.stringify(report,null,2)],{type:'application/json'}));}
+
+
   async function importFinishedPdfs(files){
     if(!files||!files.length)return;
     for(const file of files){
@@ -820,22 +665,14 @@
         const pixels=await OutlinePDF.encodeArtwork(artwork,box.width,box.height);
         items.push({name:r.outputName||filenameStem(r.name||`item-${i+1}`),artwork:null,pixels,thumb,width:box.width,height:box.height,pixelsPerMm:r.ppm,whitePaths,cutPaths,widthMm:box.width/r.ppm,heightMm:box.height/r.ppm,whiteTint:Number.isFinite(r.whiteTint)?r.whiteTint:tintDefault});
       }
-    }else if(state.mask&&!state.dirty){
-      const box=exportCrop(),artwork=cropCanvas(state.artCanvas,box);
-      items.push({name:filenameStem(els.outputName.value),artwork,width:box.width,height:box.height,pixelsPerMm:state.ppm,whitePaths:shiftPaths(state.whitePaths,box),cutPaths:shiftPaths(cutLoopsOrTrace(state.mask,state.w,state.h),box),widthMm:box.width/state.ppm,heightMm:box.height/state.ppm});
+    }else if(state.geometry.mask&&!state.job.dirty){
+      const box=exportCrop(),artwork=cropCanvas(state.art.artCanvas,box);
+      items.push({name:filenameStem(els.outputName.value),artwork,width:box.width,height:box.height,pixelsPerMm:state.art.ppm,whitePaths:shiftPaths(state.geometry.whitePaths,box),cutPaths:shiftPaths(cutLoopsOrTrace(state.geometry.mask,state.art.w,state.art.h),box),widthMm:box.width/state.art.ppm,heightMm:box.height/state.art.ppm});
     }
     if(!items.length)throw new Error('네스팅할 대상이 없습니다. 배치를 처리하거나 완성된 PDF를 추가하세요.');
     return items;
   }
-  function thumbnailDataUrl(canvas,maxW){
-    if(!canvas||!canvas.width)return null;
-    const w=Math.min(maxW||140,canvas.width),h=Math.max(1,Math.round(canvas.height*w/canvas.width));
-    const c=document.createElement('canvas');c.width=w;c.height=h;
-    const ctx=c.getContext('2d');ctx.imageSmoothingQuality='high';ctx.drawImage(canvas,0,0,w,h);
-    try{return c.toDataURL('image/png');}catch(_){return null;}
-  }
-  // Search-strategy experiments: ordering, cross-sheet absorb and how wide the
-  // beam search runs. Defaults reproduce the classic behaviour exactly.
+
   const PACK_PRECISION={fast:{beamWidth:2,candidateLimit:8},thorough:{beamWidth:6,candidateLimit:40}};
   function nestingOptions(){return {
     sheetWidthMm:Number($('sheetW')?.value)||400,
@@ -862,14 +699,90 @@
     return `행 ${result.rowCount}개 [${rows}] · 배치 ${result.placements.length}/${total} · 점유율 ${pct}% · 사용 높이 ${result.usedHeightMm.toFixed(1)} mm`;
   }
   // One line per sheet; a single sheet keeps the classic wording verbatim.
-  function nestingStatusText(packed){
-    const tail=packed.unplaced.length?` · 미배치 ${packed.unplaced.length}개: ${packed.unplaced.map(u=>u.name).join(', ')}`:'';
-    if(packed.sheets.length<=1){
-      const s=packed.sheets[0];
-      return s?nestingSummary(s.result,s.subset.length)+tail:'배치할 수 있는 이미지가 없습니다.'+tail;
-    }
-    return `시트 ${packed.sheets.length}개 · `+packed.sheets.map((s,i)=>`${i+1}: ${nestingSummary(s.result,s.subset.length)}`).join(' / ')+tail;
-  }
+    // ------------------------------------------------------------ module context
+  // The nesting view lives in shared/nest-view.js, one source for all three
+  // sites. It cannot close over this file's variables, so it is handed them:
+  // objects by reference, and the values that get reassigned behind accessors.
+  // Functions that differ per site are reached through ctx.hooks and resolved
+  // when they are called, so nothing here depends on declaration order.
+  const ctx = {
+    els, state, batchStore, renderState,
+    vars: {
+      get lastNesting(){return lastNesting;}, set lastNesting(v){lastNesting=v;},
+      get nestSelection(){return nestSelection;}, set nestSelection(v){nestSelection=v;},
+      get nestDrag(){return nestDrag;}, set nestDrag(v){nestDrag=v;},
+      get NEST_PAD_MM(){return NEST_PAD_MM;}, set NEST_PAD_MM(v){NEST_PAD_MM=v;},
+      get batchFiles(){return batchFiles;}, set batchFiles(v){batchFiles=v;},
+      get batchBusy(){return batchBusy;}, set batchBusy(v){batchBusy=v;},
+      get batchGeneration(){return batchGeneration;}, set batchGeneration(v){batchGeneration=v;},
+      get tintDefault(){return tintDefault;}, set tintDefault(v){tintDefault=v;},
+      get renderQueued(){return renderQueued;}, set renderQueued(v){renderQueued=v;},
+      get toastTimer(){return toastTimer;}, set toastTimer(v){toastTimer=v;},
+      get editorQueue(){return editorQueue;}, set editorQueue(v){editorQueue=v;},
+    },
+    // What genuinely differs per site: the pipeline each product runs, the
+    // settings it reads, the way it traces a cut loop, the labels it shows.
+    // Everything else is shared, and lives in shared/.
+    hooks: { collectNestingItems, cutLoopsOrTrace, deleteSelectedPlacement, exportJson, exportNestingPdf, importFinishedPdfs, loadFile, markPipelineDirty, maskStats, nestPointerDown, nestingOptions, nestingSummary, previewNesting, processPipeline, refreshMetrics, renderBatchQueue, renderPdfImportList, resetNestingEdits, saveBatchInto, setExportMode, setTool, settings, shiftPaths, updateNestButtons },
+    fn: {},
+  };
+  // Creation order does not matter. A module looks its collaborators up in
+  // ctx.fn when it calls them, not when it is created, so no module has to know
+  // which other module a function ended up in.
+  window.OutlineNestView.create(ctx);
+  window.OutlineUiShell.create(ctx);
+  window.OutlineWhiteTint.create(ctx);
+  window.OutlineCanvasEditor.create(ctx);
+  window.OutlineBatchRouting.create(ctx);
+  window.OutlineExportFile.create(ctx);
+  // One destructuring, so every call site below keeps the name it always had.
+  const {
+    drawNestingPreview,
+    hitTestNest,
+    markNestEdited,
+    nestPointerMove,
+    nestPointerUp,
+    nestingSheetRect,
+    nestingStatusText,
+    selectedPlacement,
+    selectionSheet,
+    sheetAt,
+    activeSheet,
+    svgPointToMm,
+    escapeHtml,
+    setEnabled,
+    setStatus,
+    settingsKey,
+    toast,
+    activeTintPercent,
+    rawSpotNames,
+    spotNames,
+    syncTintSlider,
+    updateTintScope,
+    updateWhiteInfo,
+    updateWhiteTintLabel,
+    drawBrushSegment,
+    eventPoint,
+    pointerDown,
+    pointerMove,
+    pointerUp,
+    render,
+    resetEdits,
+    saveHistory,
+    scheduleRender,
+    undo,
+    processBatch,
+    restoreBatchItem,
+    selectBatchItem,
+    stateBelongsToActive,
+    activeRecord,
+    withEditor,
+    exportCrop,
+    exportPdf,
+    exportPng,
+    exportSvg,
+  } = ctx.fn;
+
   // ---------------------------------------------------------------- sheet size
   // The operator picks the sheet; the press does not care which way round it is
   // fed. Candidates are measured, not guessed: the same job is packed into the
@@ -1068,95 +981,24 @@
   // inputs: a turned job is packed in the swapped frame, so the typed numbers
   // stop describing what is on screen. The packer's own result.sheetWidthMm is
   // the authority; the inputs are the fallback before the first pack.
-  function nestingSheetRect(sheet) {
-    const s = sheet || selectionSheet() || activeSheet();
-    const r = s && s.result;
-    if (r && Number.isFinite(r.sheetWidthMm) && Number.isFinite(r.sheetHeightMm)) {
-      return { w: r.sheetWidthMm, h: r.sheetHeightMm };
-    }
-    const opt = nestingOptions();
-    return { w: opt.sheetWidthMm, h: opt.sheetHeightMm };
-  }
+  
   // The packer caches each placement matrix at pack time. Anything that moves or
   // rotates a placement has to rebuild it, otherwise the dashed box (drawn from
   // xMm/yMm) moves while the artwork, white plate and cut line stay where they
   // were.
-  function refreshPlacementMatrix(p) {
-    if (!p) return;
-    const fn = window.OutlineNesting && window.OutlineNesting.placementMatrix;
-    if (fn) p.matrix = fn(p);
-  }
-  function sheetAt(index) {
-    return lastNesting ? lastNesting.sheets[index] || null : null;
-  }
-  function activeSheet() {
-    return sheetAt(lastNesting ? lastNesting.active : 0);
-  }
-  function selectionSheet() {
-    return nestSelection ? sheetAt(nestSelection.sheet) : activeSheet();
-  }
-  function markNestEdited(sheet) {
-    if (!sheet) sheet = selectionSheet();
-    if (!sheet) return;
-    sheet.edited = true;
-    const hint = $('nestSummaryText');
-    if (hint) hint.textContent = '수동 수정됨 · 그대로 저장됩니다';
-  }
-  function selectedPlacement() {
-    const sheet = nestSelection && nestSelection.kind === 'item' ? sheetAt(nestSelection.sheet) : null;
-    if (!sheet) return null;
-    return sheet.result.placements[nestSelection.index] || null;
-  }
+
+  
+  
+  
+  
+  
   function updateNestButtons() {
     const has = !!selectedPlacement();
     ['nestDeleteBtn'].forEach((id) => { const b = $(id); if (b) b.disabled = !has; });
   }
-  function drawNestingPreview() {
-    if (!lastNesting) return;
-    const box = $('nestingPreview');
-    if (!box) return;
-    // Every sheet the job needs, stacked: the pack fills sheet 1, the leftovers
-    // become sheet 2, and so on. Each svg edits its own sheet.
-    box.innerHTML = lastNesting.sheets.map((s, i) =>
-      `<div class="nest-sheet${i === lastNesting.active ? ' active' : ''}"><h4>시트 ${i + 1}/${lastNesting.sheets.length}</h4>` +
-      window.OutlineNesting.nestingPreviewSvg(s.result, {
-        labels: s.labels, baseGeometry: s.baseGeometry, thumbnails: s.thumbnails,
-      }) + '</div>').join('');
-    box.classList.remove('hidden');
-    box.querySelectorAll('svg').forEach((svg, i) => {
-      svg.dataset.sheet = String(i);
-      svg.classList.add('nest-svg');
-      svg.setAttribute('role', 'img');
-      svg.setAttribute('aria-label', `네스팅 시트 ${i + 1} 미리보기 · 끌어서 이동`);
-      svg.addEventListener('pointerdown', nestPointerDown);
-      svg.addEventListener('pointermove', nestPointerMove);
-      svg.addEventListener('pointerup', nestPointerUp);
-      svg.addEventListener('pointercancel', nestPointerUp);
-    });
-    updateNestButtons();
-  }
-  function svgPointToMm(svg, evt) {
-    const r = svg.getBoundingClientRect();
-    const w = nestingSheetRect(sheetAt(Number(svg.dataset.sheet))).w;
-    if (!r.width) return { x: 0, y: 0 };
-    return { x: (evt.clientX - r.left) * (w / r.width), y: (evt.clientY - r.top) * (w / r.width) };
-  }
-  function hitTestNest(mm, sheet) {
-    if (!sheet) sheet = activeSheet();
-    if (!sheet) return null;
-    const { placements, bases } = sheet.result;
-    for (let i = placements.length - 1; i >= 0; i--) {
-      const p = placements[i];
-      if (mm.x >= p.xMm - NEST_PAD_MM && mm.x <= p.xMm + p.widthMm + NEST_PAD_MM
-        && mm.y >= p.yMm - NEST_PAD_MM && mm.y <= p.yMm + p.heightMm + NEST_PAD_MM) return { kind: 'item', index: i };
-    }
-    for (let i = bases.length - 1; i >= 0; i--) {
-      const b = bases[i];
-      if (mm.x >= b.xMm - NEST_PAD_MM && mm.x <= b.xMm + 35 + NEST_PAD_MM
-        && mm.y >= b.yMm - NEST_PAD_MM && mm.y <= b.yMm + 35 + NEST_PAD_MM) return { kind: 'base', index: i };
-    }
-    return null;
-  }
+  
+  
+  
   function nestPointerDown(evt) {
     if (!lastNesting) return;
     evt.preventDefault();
@@ -1174,30 +1016,8 @@
     svg.setPointerCapture?.(evt.pointerId);
     svg.classList.add('dragging');
   }
-  function nestPointerMove(evt) {
-    if (!nestDrag) return;
-    evt.preventDefault();
-    const svg = evt.currentTarget;
-    const sheet = sheetAt(nestDrag.sheet);
-    if (!sheet) return;
-    const mm = svgPointToMm(svg, evt);
-    const { w, h } = nestingSheetRect(sheet);
-    const dx = mm.x - nestDrag.start.x, dy = mm.y - nestDrag.start.y;
-    const target = nestDrag.hit.kind === 'item'
-      ? sheet.result.placements[nestDrag.hit.index]
-      : sheet.result.bases[nestDrag.hit.index];
-    const size = nestDrag.hit.kind === 'item' ? { w: target.widthMm, h: target.heightMm } : { w: 35, h: 35 };
-    target.xMm = Math.max(0, Math.min(w - size.w, nestDrag.origin.x + dx));
-    target.yMm = Math.max(0, Math.min(h - size.h, nestDrag.origin.y + dy));
-    if (nestDrag.hit.kind === 'item') refreshPlacementMatrix(target);
-    markNestEdited(sheet);
-    drawNestingPreview();
-  }
-  function nestPointerUp() {
-    if (!nestDrag) return;
-    nestDrag = null;
-    document.querySelectorAll('.nest-svg').forEach((s) => s.classList.remove('dragging'));
-  }
+  
+  
   function deleteSelectedPlacement() {
     if (!lastNesting || !nestSelection) return;
     const sheet = sheetAt(nestSelection.sheet);
@@ -1213,66 +1033,43 @@
   }
   // A hand-placed base should not land on top of another base or an item, so a
   // blocked click walks outwards in 35 mm steps until it finds a free pocket.
-  function baseSpotFree(x, y, sheet) {
-    const { placements, bases } = sheet.result;
-    const pad = 0.3;
-    const hits = (rx, ry, rw, rh) => x < rx + rw + pad && x + 35 + pad > rx && y < ry + rh + pad && y + 35 + pad > ry;
-    for (const b of bases) if (hits(b.xMm, b.yMm, 35, 35)) return false;
-    for (const p of placements) if (hits(p.xMm, p.yMm, p.widthMm, p.heightMm)) return false;
-    return true;
-  }
+
   function resetNestingEdits() {
     if (!lastNesting) return;
     lastNesting = null; nestSelection = null;
     previewNesting();
   }
-  async function loadFile(file,slot=-1){if(!file)return;if(state.busy){toast('처리가 끝난 뒤 새 이미지를 선택하세요.');return;}$('workflowStep3').disabled=true;$('workflowStep4').disabled=true;if(!/image\/(png|webp)/.test(file.type)){toast('투명 알파가 있는 PNG 또는 WEBP 이미지를 선택하세요.');return;}const loadVersion=++state.loadVersion;if(slot>=0)batchStore.setActive(slot);state.mask=null;state.autoMask=null;state.whitePaths=[];state.whiteAreaMm2=0;state.history=[];state.metrics=null;state.cutLoops=null;state.cutVectorInfo=null;state.dirty=false;state.artCanvas=null;state.overlayCanvas=null;state.maskSlot=slot;setEnabled(false);updateWhiteInfo();resetKeyringInfo();els.processBtn.disabled=true;state.file=file;state.sourceName=file.name;if(!state.customFileName)els.outputName.value=filenameStem(file.name.replace(/\.(?:png|webp)$/i,''));
-    try{const bitmap=await createImageBitmap(file);if(loadVersion!==state.loadVersion){bitmap.close();return;}if(state.sourceBitmap)state.sourceBitmap.close();state.sourceBitmap=bitmap;const tmp=document.createElement('canvas');tmp.width=bitmap.width;tmp.height=bitmap.height;tmp.getContext('2d').drawImage(bitmap,0,0);const data=tmp.getContext('2d').getImageData(0,0,tmp.width,tmp.height).data;let minX=tmp.width,minY=tmp.height,maxX=-1,maxY=-1,hasTransparency=false;for(let y=0;y<tmp.height;y++)for(let x=0;x<tmp.width;x++){const a=data[(y*tmp.width+x)*4+3];if(a<250)hasTransparency=true;if(a>1){if(x<minX)minX=x;if(x>maxX)maxX=x;if(y<minY)minY=y;if(y>maxY)maxY=y;}}
-      if(maxX<minX)throw new Error('alpha 채널에서 전경을 찾을 수 없습니다.');if(!hasTransparency){state.file=null;els.processBtn.disabled=true;setStatus('투명 알파가 없습니다. 배경이 제거된 PNG/WEBP를 선택하세요.','error');toast('투명 알파가 있는 입력이 필요합니다.');return;}const cw=maxX-minX+1,ch=maxY-minY+1;const crop=document.createElement('canvas');crop.width=cw;crop.height=ch;
+  async function loadFile(file,slot=-1){if(!file)return;if(state.job.busy){toast('처리가 끝난 뒤 새 이미지를 선택하세요.');return;}$('workflowStep3').disabled=true;$('workflowStep4').disabled=true;if(!/image\/(png|webp)/.test(file.type)){toast('투명 알파가 있는 PNG 또는 WEBP 이미지를 선택하세요.');return;}const loadVersion=++state.job.loadVersion;if(slot>=0)batchStore.setActive(slot);state.geometry.mask=null;state.geometry.autoMask=null;state.geometry.whitePaths=[];state.geometry.whiteAreaMm2=0;state.editor.history=[];state.geometry.metrics=null;state.geometry.cutLoops=null;state.geometry.cutVectorInfo=null;state.job.dirty=false;state.art.artCanvas=null;state.art.overlayCanvas=null;state.job.maskSlot=slot;setEnabled(false);updateWhiteInfo();resetKeyringInfo();els.processBtn.disabled=true;state.job.file=file;state.job.sourceName=file.name;if(!state.job.customFileName)els.outputName.value=filenameStem(file.name.replace(/\.(?:png|webp)$/i,''));
+    try{const bitmap=await createImageBitmap(file);if(loadVersion!==state.job.loadVersion){bitmap.close();return;}if(state.job.sourceBitmap)state.job.sourceBitmap.close();state.job.sourceBitmap=bitmap;const tmp=document.createElement('canvas');tmp.width=bitmap.width;tmp.height=bitmap.height;tmp.getContext('2d').drawImage(bitmap,0,0);const data=tmp.getContext('2d').getImageData(0,0,tmp.width,tmp.height).data;let minX=tmp.width,minY=tmp.height,maxX=-1,maxY=-1,hasTransparency=false;for(let y=0;y<tmp.height;y++)for(let x=0;x<tmp.width;x++){const a=data[(y*tmp.width+x)*4+3];if(a<250)hasTransparency=true;if(a>1){if(x<minX)minX=x;if(x>maxX)maxX=x;if(y<minY)minY=y;if(y>maxY)maxY=y;}}
+      if(maxX<minX)throw new Error('alpha 채널에서 전경을 찾을 수 없습니다.');if(!hasTransparency){state.job.file=null;els.processBtn.disabled=true;setStatus('투명 알파가 없습니다. 배경이 제거된 PNG/WEBP를 선택하세요.','error');toast('투명 알파가 있는 입력이 필요합니다.');return;}const cw=maxX-minX+1,ch=maxY-minY+1;const crop=document.createElement('canvas');crop.width=cw;crop.height=ch;
       // Mirror happens here, on the cropped pixels, so every downstream stage
       // (silhouette, white spot, scaffold, preview, PDF) follows automatically.
       const cctx=crop.getContext('2d');
-      if(state.flipX){cctx.translate(cw,0);cctx.scale(-1,1);}
+      if(state.job.flipX){cctx.translate(cw,0);cctx.scale(-1,1);}
       cctx.drawImage(tmp,minX,minY,cw,ch,0,0,cw,ch);
-      state.croppedCanvas=crop;
+      state.art.croppedCanvas=crop;
       els.fileMeta.classList.remove('hidden');els.fileMeta.innerHTML=`<b>${escapeHtml(file.name)}</b><br>${bitmap.width} × ${bitmap.height}px · alpha bbox ${cw} × ${ch}px`;
       els.processBtn.disabled=false;setStatus('이미지 준비 완료 · 설정을 확인하고 파이프라인을 실행하세요.');toast('이미지를 브라우저 메모리에 불러왔습니다.');
       // Fast preview before processing.
       els.canvasWrap.classList.remove('empty-state');els.canvasWrap.classList.add('has-image');const ctx=els.canvas.getContext('2d');els.canvas.width=bitmap.width;els.canvas.height=bitmap.height;
-      if(state.flipX){ctx.translate(bitmap.width,0);ctx.scale(-1,1);}
+      if(state.job.flipX){ctx.translate(bitmap.width,0);ctx.scale(-1,1);}
       ctx.drawImage(bitmap,0,0);
-    }catch(e){if(loadVersion===state.loadVersion)setStatus('이미지 읽기 실패: '+e.message,'error');}
+    }catch(e){if(loadVersion===state.job.loadVersion)setStatus('이미지 읽기 실패: '+e.message,'error');}
   }
   // RLE lives in rle.js now; keep the local names for call sites.
-  const {packMask,unpackMask}=OutlineRle;
-  function blobFromCanvas(canvas){return new Promise((resolve,reject)=>canvas.toBlob(b=>b?resolve(b):reject(new Error('이미지 압축 실패')),'image/png'));}
+
   async function saveBatchInto(index){
-    if(!batchStore.inRange(index)||!state.mask||!state.artCanvas)return;
+    if(!batchStore.inRange(index)||!state.geometry.mask||!state.art.artCanvas)return;
     // Capture the whole item synchronously. The await below must never re-read
     // `state`, otherwise a tab switch mid-save mixes two items together.
     const prevRec=batchStore.ref(index);
-    const snapshot={whiteTint:prevRec&&Number.isFinite(prevRec.whiteTint)?prevRec.whiteTint:tintDefault,name:batchFiles[index]?.name||state.sourceName,settingsKey:settingsKey(),sourceName:state.sourceName,w:state.w,h:state.h,ppm:state.ppm,maskRle:packMask(state.mask),autoRle:packMask(state.autoMask||state.mask),whitePaths:JSON.parse(JSON.stringify(state.whitePaths)),whiteAreaMm2:state.whiteAreaMm2,metrics:JSON.parse(JSON.stringify(state.metrics||{})),outputName:els.outputName.value,customFileName:state.customFileName,dirty:state.dirty,history:state.history.map(packMask),cutLoops:state.cutLoops?JSON.parse(JSON.stringify(state.cutLoops)):null,file:batchFiles[index],pixels:state.w*state.h};
-    const canvas=state.artCanvas;
+    const snapshot={whiteTint:prevRec&&Number.isFinite(prevRec.whiteTint)?prevRec.whiteTint:tintDefault,name:batchFiles[index]?.name||state.job.sourceName,settingsKey:settingsKey(),sourceName:state.job.sourceName,w:state.art.w,h:state.art.h,ppm:state.art.ppm,maskRle:packMask(state.geometry.mask),autoRle:packMask(state.geometry.autoMask||state.geometry.mask),whitePaths:JSON.parse(JSON.stringify(state.geometry.whitePaths)),whiteAreaMm2:state.geometry.whiteAreaMm2,metrics:JSON.parse(JSON.stringify(state.geometry.metrics||{})),outputName:els.outputName.value,customFileName:state.job.customFileName,dirty:state.job.dirty,history:state.editor.history.map(packMask),cutLoops:state.geometry.cutLoops?JSON.parse(JSON.stringify(state.geometry.cutLoops)):null,file:batchFiles[index],pixels:state.art.w*state.art.h};
+    const canvas=state.art.artCanvas;
     snapshot.artBlob=await blobFromCanvas(canvas);
     batchStore.put(index,snapshot);
     renderBatchQueue();
   }
-  async function restoreBatchItem(index){
-    const r=batchStore.get(index);if(!r)return;batchStore.setActive(index);
-    // RenderState stages the whole item, then publishes it in one step. If the
-    // user clicks again while we decode, the older commit is dropped instead of
-    // publishing a mask next to another item's white paths.
-    await renderState.commit(async()=>{
-      const bmp=await createImageBitmap(r.artBlob);
-      const artCanvas=document.createElement('canvas');artCanvas.width=r.w;artCanvas.height=r.h;artCanvas.getContext('2d').drawImage(bmp,0,0);bmp.close();
-      const overlayCanvas=document.createElement('canvas');overlayCanvas.width=r.w;overlayCanvas.height=r.h;
-      return {sourceName:r.sourceName,file:r.file,w:r.w,h:r.h,ppm:r.ppm,mask:unpackMask(r.maskRle,r.pixels),autoMask:unpackMask(r.autoRle||r.maskRle,r.pixels),artCanvas,overlayCanvas,whitePaths:JSON.parse(JSON.stringify(r.whitePaths)),whiteAreaMm2:r.whiteAreaMm2,metrics:JSON.parse(JSON.stringify(r.metrics)),dirty:r.dirty,history:r.history.map(x=>unpackMask(x,r.pixels)),cutLoops:r.cutLoops?JSON.parse(JSON.stringify(r.cutLoops)):null,customFileName:r.customFileName,maskSlot:index};
-    });
-    if(batchStore.active!==index)return;
-    syncTintSlider();
-    els.outputName.value=r.outputName;els.fileMeta.classList.remove('hidden');els.fileMeta.innerHTML=`<b>${escapeHtml(r.name)}</b><br>배치 결과 ${index+1}/${batchFiles.length}`;
-    els.processBtn.disabled=false;setEnabled(!state.dirty);render();refreshMetrics();updateWhiteInfo();renderBatchQueue();
-  }
+  
   function renderBatchQueue(){
     updateTintScope();
     const bar=$('batchQueueBar'),btn=$('batchProcessBtn');if(!bar)return;
@@ -1293,46 +1090,11 @@
   // the last processed design into the slot being restored - on the standi site
   // about a third of batch runs came back with slot 0 holding design 06, and the
   // nesting silently packed two copies of one item. Agreement is required.
-  function stateBelongsToActive(){const {mask,maskSlot}=state;return !!mask&&batchStore.active>=0&&maskSlot===batchStore.active;}
-  async function selectBatchItem(i){
-    if(i===batchStore.active)return;
-    if(stateBelongsToActive())await saveBatchInto(batchStore.active);
-    if(batchStore.has(i)){await restoreBatchItem(i);return;}
-    batchStore.setActive(i);state.customFileName=false;
-    await loadFile(batchFiles[i],i);syncTintSlider();
-    renderBatchQueue();
-  }
+  
+  
 
-  async function processBatch(){if(batchBusy||batchFiles.length<2)return;batchBusy=true;$('batchProcessBtn').disabled=true;renderBatchQueue();
-    const gen=batchGeneration;const files=batchFiles.slice();
-    try{
-    if(stateBelongsToActive())await saveBatchInto(batchStore.active);
-    for(let i=0;i<files.length;i++){
-      if(gen!==batchGeneration){setStatus('새 이미지 목록으로 교체되어 배치를 중단했습니다.');break;}
-      const cached=batchStore.get(i);
-      // Reuse a stored result only if it was produced with the current settings.
-      if(cached&&cached.maskRle&&cached.settingsKey===settingsKey())continue;
-      if(cached&&!cached.maskRle)continue;
-      state.customFileName=false;setStatus(`배치 처리 ${i+1}/${files.length} · ${files[i].name}`,'busy');
-      // Each item is isolated: one bad file must never take the batch down.
-      try{
-        await loadFile(files[i],i);
-        if(!state.file||!state.croppedCanvas)throw new Error('이미지 알파 또는 디코딩 오류');
-        await processPipeline();
-        if(!state.mask)throw new Error(els.status.textContent||'결과를 만들지 못했습니다.');
-        state.maskSlot=i;
-        if(gen===batchGeneration)await saveBatchInto(i);
-      }catch(err){
-        if(gen===batchGeneration)batchStore.put(i,{name:files[i].name,error:err&&err.message?err.message:String(err),file:files[i]});
-      }
-      renderBatchQueue();
-    }
-    if(gen!==batchGeneration)return;
-    const first=files.findIndex((f,i)=>batchStore.get(i)?.maskRle);if(first>=0)await restoreBatchItem(first);
-    const ready=files.filter((f,i)=>batchStore.get(i)?.maskRle).length;
-    setStatus(`배치 완료 · ${ready}/${files.length}개 결과 준비됨`);
-  }finally{batchBusy=false;renderBatchQueue();}}
-  function escapeHtml(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+  
+  
 
   // One numbered flow (1 업로드 · 2 세부설정 · 3 편집 · 4 내보내기): the top nav
   // and the sidebar/workspace badges share it; nav buttons scroll to the step.
@@ -1346,10 +1108,10 @@
       if(on)b.setAttribute('aria-current','step');else b.removeAttribute('aria-current');
     });
   }));
-  document.querySelectorAll('.layer-toggle').forEach(btn=>btn.addEventListener('click',()=>{const layer=btn.dataset.layer,key=layer==='art'?'showArt':layer==='white'?'showWhite':'showCut';state[key]=!state[key];if(layer==='white')els.whitePreview.checked=state.showWhite;btn.classList.toggle('active',state[key]);btn.setAttribute('aria-pressed',String(state[key]));btn.querySelector('.eye').textContent=state[key]?'◉':'○';render();}));
+  document.querySelectorAll('.layer-toggle').forEach(btn=>btn.addEventListener('click',()=>{const layer=btn.dataset.layer,key=layer==='art'?'showArt':layer==='white'?'showWhite':'showCut';state[key]=!state[key];if(layer==='white')els.whitePreview.checked=state.view.showWhite;btn.classList.toggle('active',state[key]);btn.setAttribute('aria-pressed',String(state[key]));btn.querySelector('.eye').textContent=state[key]?'◉':'○';render();}));
   els.fileInput.addEventListener('change',async e=>{const files=Array.from(e.target.files||[]);e.target.value='';if(!files.length)return;batchGeneration++;   // stop any running batch immediately
-   withEditor(async()=>{batchFiles=files;batchStore.reset(files.length);batchStore.setActive(0);state.customFileName=false;renderBatchQueue();await loadFile(files[0],0);});});
-  els.processBtn.addEventListener('click',()=>withEditor(async()=>{await processPipeline();state.maskSlot=batchFiles.length>1?batchStore.active:-1;if(batchStore.active>=0&&batchFiles.length>1&&state.mask)await saveBatchInto(batchStore.active);}));
+   withEditor(async()=>{batchFiles=files;batchStore.reset(files.length);batchStore.setActive(0);state.job.customFileName=false;renderBatchQueue();await loadFile(files[0],0);});});
+  els.processBtn.addEventListener('click',()=>withEditor(async()=>{await processPipeline();state.job.maskSlot=batchFiles.length>1?batchStore.active:-1;if(batchStore.active>=0&&batchFiles.length>1&&state.geometry.mask)await saveBatchInto(batchStore.active);}));
   $('batchProcessBtn').addEventListener('click',()=>withEditor(processBatch));
   els.brushTool.addEventListener('click',()=>setTool('brush'));els.eraserTool.addEventListener('click',()=>setTool('eraser'));
   els.brushSize.addEventListener('input',()=>{els.brushSizeText.value=Number(els.brushSize.value).toFixed(1).replace(/\.0$/,'')+' mm';render();});
@@ -1358,20 +1120,20 @@
   // Mirroring invalidates the current result. Re-derive it from the source image
   // instead of trying to mirror the mask after the fact.
   $('flipX')?.addEventListener('change',async(e)=>{
-    state.flipX=!!e.target.checked;
-    if(!state.file)return;
+    state.job.flipX=!!e.target.checked;
+    if(!state.job.file)return;
     const slot=batchStore.active>=0?batchStore.active:-1;
-    await loadFile(state.file,slot);
-    if(state.flipX!==!!$('flipX').checked)return;
-    if(state.croppedCanvas){markPipelineDirty();await processPipeline();}
+    await loadFile(state.job.file,slot);
+    if(state.job.flipX!==!!$('flipX').checked)return;
+    if(state.art.croppedCanvas){markPipelineDirty();await processPipeline();}
     else setStatus('이미지를 다시 불러오지 못했습니다.','error');
   });
   $('nestingPreviewBtn')?.addEventListener('click',previewNesting);$('nestingPdfBtn')?.addEventListener('click',exportNestingPdf);
   // One export panel, two destinations: the operator picks single piece or
   // nesting sheet and only the controls for that choice stay on screen.
   function setExportMode(mode){
-    state.exportMode=mode==='sheet'?'sheet':'single';
-    const sheet=state.exportMode==='sheet';
+    state.job.exportMode=mode==='sheet'?'sheet':'single';
+    const sheet=state.job.exportMode==='sheet';
     els.modeSingle?.classList.toggle('active',!sheet);
     els.modeSheet?.classList.toggle('active',sheet);
     if(els.modeSingle)els.modeSingle.setAttribute('aria-pressed',String(!sheet));
@@ -1386,7 +1148,7 @@
   $('pdfImportInput')?.addEventListener('change',async(e)=>{const files=[...(e.target.files||[])];e.target.value='';await importFinishedPdfs(files);});
   $('pdfImportClear')?.addEventListener('click',()=>{pdfNestingItems.length=0;renderPdfImportList();$('nestingPreview')?.classList.add('hidden');const st=$('nestingStatus');if(st)st.textContent='';toast('가져온 PDF를 비웠습니다.');});
   els.whiteSwatch.addEventListener('change',()=>{const custom=els.whiteSwatch.value==='custom';els.whiteCustomWrap.classList.toggle('hidden',!custom);if(custom)els.whiteCustom.focus();});
-  els.whitePreview.addEventListener('change',()=>{state.showWhite=els.whitePreview.checked;const btn=document.querySelector('.layer-toggle[data-layer="white"]');if(btn){btn.classList.toggle('active',state.showWhite);btn.setAttribute('aria-pressed',String(state.showWhite));btn.querySelector('.eye').textContent=state.showWhite?'◉':'○';}render();});els.outputName.addEventListener('input',()=>{state.customFileName=true;});
+  els.whitePreview.addEventListener('change',()=>{state.view.showWhite=els.whitePreview.checked;const btn=document.querySelector('.layer-toggle[data-layer="white"]');if(btn){btn.classList.toggle('active',state.view.showWhite);btn.setAttribute('aria-pressed',String(state.view.showWhite));btn.querySelector('.eye').textContent=state.view.showWhite?'◉':'○';}render();});els.outputName.addEventListener('input',()=>{state.job.customFileName=true;});
   els.editWhiteTint?.addEventListener('input',()=>{
     const v=Number(els.editWhiteTint.value),cl=Number.isFinite(v)?Math.max(0,Math.min(100,v)):100;
     if(activeRecord())batchStore.update(batchStore.active,{whiteTint:cl});else tintDefault=cl;
@@ -1395,11 +1157,18 @@
   els.editWhiteTint?.addEventListener('change',updateWhiteTintLabel);
   updateWhiteTintLabel();
   SETTING_IDS.forEach(id=>$(id).addEventListener('input',markPipelineDirty));
-  els.canvas.addEventListener('pointerdown',pointerDown);els.canvas.addEventListener('pointermove',pointerMove);els.canvas.addEventListener('pointerup',pointerUp);els.canvas.addEventListener('pointercancel',pointerUp);els.canvas.addEventListener('pointerleave',()=>{if(!state.painting){state.cursor=null;render();}});
+  els.canvas.addEventListener('pointerdown',pointerDown);els.canvas.addEventListener('pointermove',pointerMove);els.canvas.addEventListener('pointerup',pointerUp);els.canvas.addEventListener('pointercancel',pointerUp);els.canvas.addEventListener('pointerleave',()=>{if(!state.editor.painting){state.editor.cursor=null;render();}});
 
   $('nestDeleteBtn')?.addEventListener('click',deleteSelectedPlacement);
   $('nestResetBtn')?.addEventListener('click',resetNestingEdits);
-  const resetNestingPreview=()=>{if(lastNesting){lastNesting=null;nestSelection=null;updateNestButtons();$('nestingPreview')?.classList.add('hidden');$('nestEditStep')?.setAttribute('hidden','');}if(lastCompare){lastCompare=null;const cb=$('nestCompareBox');if(cb){cb.setAttribute('hidden','');cb.innerHTML='';}}};
+  // Throwing the sheets away has to throw their numbers away too. Hiding the
+  // drawing while the status line keeps reporting "행 1개 · 배치 2/2 · 점유율
+  // 90.9%" leaves numbers on screen that read as a report about the size just
+  // typed - they measured a sheet that no longer exists. Same shape of defect
+  // as the comparison table that was hidden with its rows still inside it.
+  const resetNestingPreview=()=>{if(lastNesting){lastNesting=null;nestSelection=null;updateNestButtons();$('nestingPreview')?.classList.add('hidden');$('nestEditStep')?.setAttribute('hidden','');}
+    const staleStatus=$('nestingStatus');if(staleStatus)staleStatus.textContent='';
+    const staleSummary=$('nestSummaryText');if(staleSummary)staleSummary.textContent='';if(lastCompare){lastCompare=null;const cb=$('nestCompareBox');if(cb){cb.setAttribute('hidden','');cb.innerHTML='';}}};
   ['sheetW','sheetH','sheetGap'].forEach((id)=>$(id)?.addEventListener('input',resetNestingPreview));
   ['packOrder','packPrecision','rotPolicy'].forEach((id)=>$(id)?.addEventListener('change',resetNestingPreview));
   $('packAbsorb')?.addEventListener('change',resetNestingPreview);
@@ -1407,7 +1176,7 @@
   $('nestCompareBtn')?.addEventListener('click',()=>withEditor(compareSheetSizes));
 
   // Test/bench hook: lets a harness pack the very items the UI would pack.
-  window.OutlineApp={collectNestingItems,nestingOptions,compareSheetSizes,compareRank,packJobForSize,nestingSheetRect};
+  window.OutlineApp={collectNestingItems,nestingOptions,compareSheetSizes,compareRank,packJobForSize,nestingSheetRect,selectionSheet,svgPointToMm,hitTestNest,activeSheet};
 
   window.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='z'){e.preventDefault();undo();}});
   for(const ev of ['dragenter','dragover'])els.dropZone.addEventListener(ev,e=>{e.preventDefault();els.dropZone.classList.add('dragover');});

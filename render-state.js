@@ -6,6 +6,8 @@
  * The bug this fixes: the editor used to assign
  *   state.mask = ...; state.whitePaths = ...;   (spread across an `await`)
  * so a tab switch could publish item A's mask next to item B's white paths.
+ * (Both fields live in state.geometry now; the flat spelling above is what the
+ * code looked like when the bug was real.)
  *
  * Contract:
  *   - A commit builds the whole snapshot first, then publishes it in one step.
